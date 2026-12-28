@@ -10,6 +10,8 @@ from bin_picking.config import (
     SuctionGraspConfig,
 )
 from bin_picking.pipeline import Roadmap1Pipeline
+from bin_picking.pipeline2.segmenter import DualStreamRGBDSegmenter
+from bin_picking.pipeline3.segmenter import HyperSegRGBDSegmenter
 from bin_picking.stages import (
     CentroidNormalSuctionSynthesizer,
     ClassAgnosticSegmenter,
@@ -18,7 +20,6 @@ from bin_picking.stages import (
     PickOrderSelector,
     RFDETRRGBDSegmenter,
     SuctionGraspSynthesizer,
-    UOISNet3DSegmenter,
 )
 from bin_picking.types import (
     CameraIntrinsics,
@@ -43,6 +44,8 @@ __all__ = [
     "DepthRepairResult",
     "DirectVisibilityHead",
     "DirectVisibilityPickOrder",
+    "DualStreamRGBDSegmenter",
+    "HyperSegRGBDSegmenter",
     "Phase1Output",
     "PickOrderConfig",
     "PickOrderResult",
@@ -59,5 +62,4 @@ __all__ = [
     "SuctionGraspConfig",
     "SuctionGraspSynthesizer",
     "SuctionPose",
-    "UOISNet3DSegmenter",
 ]

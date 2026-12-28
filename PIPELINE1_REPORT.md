@@ -39,7 +39,7 @@ Benchmark reference from your screenshot:
 1. **Latency (~25–80 ms PyTorch `tta=1`, ~108 ms `tta=4` on RTX 3060 vs. 11.85 ms TensorRT `YOLO11-RGBD`):**
    - Perfectly fast for **Stop-and-Shoot palletizing** (where robot pick cycles are 1,500–3,000 ms), **not** competitive for 80+ FPS moving-conveyor tracking unless exported to TensorRT FP16.
 2. **Slower Cold Convergence & Higher Sim-to-Real Sensitivity than Pure CNNs:**
-   - Transformer detectors (`RF-DETR`) require **25–40 epochs** to fully converge and **cannot reach >99.5% on real factories from synthetic-only data alone**. You *must* mix real CC-BY-4.0 cardboard datasets and run the 5-minute `onboard_site.py` (20–30 real D435 frames with SAM 2 + 50% replay buffer) to lock in >99.5% real-world accuracy.
+   - Transformer detectors (`RF-DETR`) require **25–40 epochs** to fully converge and **cannot reach >99.5% on real factories from synthetic-only data alone**. You *must* mix real CC-BY-4.0 cardboard datasets and run the 5-minute `pipeline1_rfdetr.py onboard` (20–30 real D435 frames with SAM 2 + 50% replay buffer) to lock in >99.5% real-world accuracy.
 3. **Early Single-Stream Fusion Only:**
    - Depth and surface normals are fused only at the DINOv2 patch-embedding stem (`12×12` patches). Under **extreme near-blackout lighting**, RGB channels can still perturb early ViT tokens more than in a dedicated **Dual-Stream RGB + Geometry Pyramid** architecture.
 4. **Fixed Square Low-Res Patch Grid (`384×384` for Small):**
@@ -63,18 +63,18 @@ Never deploy a 10-epoch synthetic-only checkpoint directly to a factory. Use thi
      - Amazon `ARMBench` Segmentation (`amazon/armbench-segmentation`, CC-BY-4.0)
    - Train 7-channel `rgbd_geom` directly on the merged real + synthetic datasets (`depth_dropout=0.20` lets 2D real RGB datasets and 3D RGB-D scenes co-train seamlessly!):
    ```powershell
-   python train_rfdetr_rgbd.py --train-data data/synth_boxes_v2 data/real_cartons_ccby4 --val-data data/synth_boxes_v2 --variant small --mode rgbd_geom --epochs 30 --batch-size 8 --grad-accum 2 --out checkpoints/rfdetr_geom_small
+   python pipeline1_rfdetr.py train --train-data data/synth_boxes_v2 data/real_cartons_ccby4 --val-data data/synth_boxes_v2 --variant small --mode rgbd_geom --epochs 30 --batch-size 8 --grad-accum 2 --out checkpoints/rfdetr_geom_small
    ```
 3. **5-Minute Real-Factory Site Commissioning + 1-Second Empty-Pallet Calibration:**
    ```powershell
    # Capture 25 real D435 frames in your actual cell, label with Apache 2.0 SAM 2, replay-buffered fine-tune
-   python onboard_site.py --site-dir data/site_cell1 --num-frames 25 --sam2-model small --train --base-checkpoint checkpoints/rfdetr_geom_small/best.pt --replay-data data/synth_boxes_v2 --epochs 20 --batch-size 4 --lr 5e-5 --out-ckpt checkpoints/site_cell1
+   python pipeline1_rfdetr.py onboard --site-dir data/site_cell1 --num-frames 25 --sam2-model small --train --base-checkpoint checkpoints/rfdetr_geom_small/best.pt --replay-data data/synth_boxes_v2 --epochs 20 --batch-size 4 --lr 5e-5 --out-ckpt checkpoints/site_cell1
 
    # One-second empty-pallet reference depth capture (guarantees 0% pallet/floor false positives)
-   python run_roadmap1.py --save-empty-bg cell1_empty_bg.png
+   python pipeline1_rfdetr.py calibrate-bg --out cell1_empty_bg.png
 
    # Production inference on RTX 3060 with 4-view TTA consensus + empty-pallet subtraction
-   python run_roadmap1.py --seg-weights checkpoints/site_cell1/best.pt --tta 4 --bg-depth cell1_empty_bg.png
+   python pipeline1_rfdetr.py run --weights checkpoints/site_cell1/best.pt --tta 4 --bg-depth cell1_empty_bg.png
    ```
 
 ---

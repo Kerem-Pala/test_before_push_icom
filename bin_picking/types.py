@@ -111,13 +111,11 @@ class SegmentationResult:
 
     instance_mask: NDArray[np.int32]  # (H, W) int32
     num_instances: int
-    foreground_mask: Optional[NDArray[np.uint8]] = None  # (H, W) 0=bg, 1=table, 2=objects
-    initial_mask: Optional[NDArray[np.int32]] = None  # (H, W) pre-RRN DSN instance mask
-    dsn_features: Optional[NDArray[np.float32]] = None  # Optional (C, H', W') frozen DSN features
+    feature_map: Optional[NDArray[np.float32]] = None  # Optional (C, H', W') features for neural visibility head
     inference_ms: float = 0.0
     total_ms: float = 0.0
     device: str = "cpu"
-    model_name: str = "uois_net_3d"
+    model_name: str = "rfdetr_rgbd"
 
 
 @dataclass

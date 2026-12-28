@@ -1,4 +1,4 @@
-"""Phase 2A interface: Class-agnostic RGB-D segmentation (UOIS-Net-3D / IAM RGB-D)."""
+"""Phase 2A interface: RGB-D carton instance segmentation (RF-DETR / DualStream / HyperSeg)."""
 
 from __future__ import annotations
 

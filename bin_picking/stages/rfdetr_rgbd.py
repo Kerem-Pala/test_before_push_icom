@@ -7,7 +7,7 @@ Builds directly on Roboflow's Apache 2.0 ``rfdetr`` package (``RFDETRSegNano``,
   with zero-initialized geometric weights so epoch 0 preserves 100% of pretrained DINOv2
   representations.
 - Shared model builder ``build_rfdetr_rgbd_model()`` is used identically by both live
-  inference (``RFDETRRGBDSegmenter``) and training (``train_rfdetr_rgbd.py``).
+  inference (``RFDETRRGBDSegmenter``) and training (``pipeline1_rfdetr.py train``).
 - Self-contained checkpoints record variant, resolution, channel count, and geometry mode
   so training on an RTX A4000 and deploying on an RTX 3060 never suffer config skew.
 """
@@ -32,7 +32,6 @@ from bin_picking.stages.mask_postprocess import (
     build_tta_batch,
     finalize_carton_instance_mask,
     fuse_tta_predictions,
-    mask_iou_nms as _mask_iou_nms,
 )
 from bin_picking.stages.rgbd_geometry import (
     build_rgbd_tensor,
@@ -350,7 +349,7 @@ class RFDETRRGBDSegmenter(ClassAgnosticSegmenter):
             self._is_coco_zero_shot = True
             logger.warning(
                 "No fine-tuned rfdetr_checkpoint supplied; loading COCO-pretrained RFDETRSeg-%s "
-                "(3-ch RGB). Train on stacked boxes with train_rfdetr_rgbd.py for >99%% carton accuracy.",
+                "(3-ch RGB). Train on stacked boxes with 'python pipeline1_rfdetr.py train' for >99%% carton accuracy.",
                 self.config.rfdetr_variant,
             )
 

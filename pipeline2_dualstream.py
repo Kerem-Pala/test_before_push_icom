@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- onboard ---
     p_onb = sub.add_parser("onboard", help="5-minute site capture + SAM 2 labeling + Pipeline 2 fine-tune.")
-    add_common_onboard_args(p_onb)
+    add_common_onboard_args(p_onb, default_lr=2e-4)
     p_onb.add_argument("--variant", default="base", choices=["lite", "base", "large"])
     p_onb.add_argument("--input-hw", type=int, nargs=2, default=None, metavar=("H", "W"))
 

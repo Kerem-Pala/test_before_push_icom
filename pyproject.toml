@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "bin-picking"
 version = "0.1.0"
-description = "Commercial-safe industrial bin-picking RGB-D pipeline (RealSense D435 + PromptDA + RF-DETR-RGBD / DualStream-RGBD)."
+description = "Commercial-safe industrial bin-picking RGB-D framework (RealSense D435 + PromptDA + RF-DETR-RGBD / DualStream-RGBD / HyperSeg-RGBD)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [

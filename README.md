@@ -25,10 +25,10 @@ Modular Python framework implementing **Roadmap 1** for eye-in-hand Intel RealSe
    - Checks **repair consistency** & **near-depth plausibility**: repaired depth must agree with raw sensor depth wherever the sensor was valid and must not hallucinate closer surfaces inside voids.
    - Emits explicit status flags (`OK`, `REPAIRED_FROM_LOW_CPC`, `DEPTH_INVALID_TOO_CLOSE_OR_GLOSSY`, `DEPTH_REPAIR_INCONSISTENT`, `DEPTH_NOT_METRIC`) instead of silently dropping frames.
 
-### Phase 2 — Dual Commercial-Safe Carton Segmentation Pipelines & Pick Ordering
+### Phase 2 — Three Commercial-Safe Carton Segmentation Pipelines & Pick Ordering
 
 4. **Pipeline 1 (`pipeline1_rfdetr.py`) — Apache 2.0 RF-DETR-RGBD (DINOv2 Transformer)**
-   - Built on Roboflow's **Apache 2.0** `RF-DETR-Seg` (`nano`/`small`/`medium`/`large`) with 7-channel distance-invariant fusion (`rgbd_geom`: RGB + 88th-percentile multi-scale relative height + 3D surface normals), official layer-wise ViT LR decay (`lr_encoder=1.5e-4`, decay `0.8`), and per-batch multi-scale training.
+   - Built on Roboflow's **Apache 2.0** `RF-DETR-Seg` (`nano`/`small`/`medium`/`large`) with 7-channel distance-invariant fusion (`rgbd_geom`: RGB + 88th-percentile multi-scale relative height + 3D surface normals), RGB-blackout dropout (`--rgb-dropout 0.08`), official layer-wise ViT LR decay (`lr_encoder=1.5e-4`, decay `0.8`), and per-batch multi-scale training.
    - See [PIPELINE1_REPORT.md](PIPELINE1_REPORT.md) for architecture details and benchmark trade-offs.
 
 5. **Pipeline 2 (`pipeline2_dualstream.py`) — Commercial-Safe Dual-Stream Cross-Gated RGB-D + Guided 64×64 RoI MaskNet**
@@ -36,26 +36,30 @@ Modular Python framework implementing **Roadmap 1** for eye-in-hand Intel RealSe
    - Native rectangular input (`512×384` / `640×480` — zero square squash!), **Guided Stride-4 `64×64` Nonlinear RoI-Aligned Mask Head** (with Target-Box Prior, RoI-Centered Relative Depth, and 3× neighbor-spillover loss), auxiliary foreground & per-instance seam supervision, and **Dual Modality Dropout** (12% RGB blackout + 18% depth dropout) for extreme factory low-light/glare immunity.
    - See [PIPELINE2_REPORT.md](PIPELINE2_REPORT.md) for head-to-head GPU benchmarks vs. Pipeline 1 and screenshot models.
 
-6. **Shared Factory 3D Guardrails, Synthetic 3D Generator & Head-to-Head Comparer**
+6. **Pipeline 3 (`pipeline3_hyperseg.py`) — Ultra-Fast Cascade Hybrid `HyperSeg-RGBD` (Max Speed + Accuracy Rival)**
+   - **100% BSD-3 + Own IP** (zero AGPL, zero `rfdetr` dependency): cuDNN Tensor-Core `ResNet18` (`turbo`) / `ResNet34` (`base`/`pro`) expanded to 8-ch + lightweight **5-ch Pure-3D Geometry Side-Pyramid** + deploy-folded **`RepPAN` + `AIFI` Global Transformer** + **Weight-Shared DFL Stage-1** + **Stage-2 Cascade Box Refiner & Stride-2/4 3D-Guided `64×64` Mask Head** (handles occluded L-shaped lower cartons and hits `85.9%` Dark-Light Mask mAP50!).
+   - Losslessly folds every ResNet/RepConv/Head BatchNorm via `switch_to_deploy()` (`~1e-6` parity) for `16–21 ms` FP16 inference on RTX 3060 (`~7–12 ms` on RTX A4000) and supports `--fast-seg` for pure max-FPS segmentation without pickup overhead.
+   - See [PIPELINE3_REPORT.md](PIPELINE3_REPORT.md) for 3-way GPU benchmarks against Pipelines 1 & 2 and SOTA models.
+
+7. **Shared Factory 3D Guardrails, Synthetic 3D Generator & 3-Way Head-to-Head Comparer**
    - `bin_picking/stages/mask_postprocess.py` & `rgbd_geometry.py`: Zero-duplication batched 2/4-view Stop-and-Shoot TTA (`--tta 4` with exact `nx`/`ny` normal flips and soft-probability consensus), depth-consistent overlap arbitration, 3D cliff & 3-px PromptDA ramp trimming, deterministic metric 3D PCA box-size/depth guardrails, and 1-second empty-pallet depth subtraction (`calibrate-bg` / `--bg-depth`).
    - `generate_synthetic_boxes.py`: Multi-worker (`--workers`) 3D RGB-D factory generator with **true 3D wooden EUR/US pallets, plastic pallets, roller conveyors, 3D hard-negative distractors (totes, planks, rack posts), empty-pallet negative scenes, and 3D ray-traced cast shadows**.
-   - `compare_pipelines.py`: Side-by-side head-to-head evaluator (Box/Mask mAP50, Mask mAP50-95, Dark-Light Mask mAP50, Empty-Pallet BG FP/img, GPU Latency/FPS, JSON report + visual comparison dashboard).
-   - **Legacy/Zero-Shot fallback:** MIT-licensed **UOIS-Net-3D** (`bin_picking/stages/uois_net_3d.py`) remains pluggable via `--seg-backend uois`.
+   - `compare_pipelines.py`: Side-by-side 2-way or 3-way head-to-head evaluator (Box/Mask mAP50, Mask mAP50-95, Dark-Light Mask mAP50, Empty-Pallet BG FP/img, GPU Latency/FPS, JSON report + visual comparison dashboard).
 
-7. **Direct Visibility Head Pick Ordering (`bin_picking/stages/direct_visibility.py`)**
+8. **Direct Visibility Head Pick Ordering (`bin_picking/stages/direct_visibility.py`)**
    - Ranks cartons from safest unobstructed top-layer box to bottom using scalar visibility scores $v_i \in [0, 1]$ (no heavy amodal shape completion).
    - **Zero-training 3D geometric mode (default):** combines local 3D boundary occlusion (checks if any neighboring carton sits closer along the shared seam), top-layer elevation (uses base `+Z` when `robot_pose_base_T_ee` + `hand_eye_ee_T_cam` are given, else overhead camera depth), mask solidity/convexity, and FOV border margin.
-   - **Learned neural head (`DirectVisibilityHead`):** optional lightweight PyTorch MLP over pooled frozen DSN decoder features + geometric descriptors when a trained `weights_path` is provided.
+   - **Learned neural head (`DirectVisibilityHead`):** optional lightweight PyTorch MLP over pooled segmentation features (`SegmentationResult.feature_map`) + geometric descriptors when a trained `weights_path` is provided.
 
 ### Phase 3 — Centroid + Surface Normal 6-DoF Suction Grasp Synthesis
 
-8. **Centroid & Normal Suction Synthesizer (`bin_picking/stages/suction_grasp.py`)**
+9. **Centroid & Normal Suction Synthesizer (`bin_picking/stages/suction_grasp.py`)**
    - Tailored for neatly stacked cardboard cartons (fast, deterministic, no heavy Seg2Grasp RANSAC needed).
    - Places the suction point at the carton's interior geometric centroid (snapping smoothly into the distance-transform safe core if concave/occluded).
    - Estimates the top-face surface normal via outlier-trimmed local PCA over the contact patch, oriented toward the camera, and builds a full right-handed `4×4` pose `pose_cam_T_grasp` (`+Z` approach into box, `+X` aligned with box major axis) plus `pose_base_T_grasp` when hand-eye + robot pose are supplied.
    - Gates every candidate on repaired patch coverage, planarity RMSE, surface tilt, suction cup clearance, and optional raw patch CPC.
 
-9. **Visualization & Export (`bin_picking/visualization.py`)**
+10. **Visualization & Export (`bin_picking/visualization.py`)**
    - Phase 1: 3-panel OpenCV comparison (`RGB | Raw Depth | PromptDA Repaired Depth`).
    - Full Roadmap 1: 2×2 dashboard (`Suction Grasps & 3D Normals | Segmentation + Visibility Rank | Raw Depth | Repaired Depth`), plus 16-bit depth/instance PNGs and complete JSON `metadata.json`.
 
@@ -67,16 +71,18 @@ Modular Python framework implementing **Roadmap 1** for eye-in-hand Intel RealSe
 .
 ├── pipeline1_rfdetr.py            # [PIPELINE 1] Single-file CLI: train | run | onboard | calibrate-bg
 ├── pipeline2_dualstream.py        # [PIPELINE 2] Single-file CLI: train | run | onboard | calibrate-bg
-├── compare_pipelines.py           # [COMPARER]   Head-to-head mAP, Dark-Light, Latency & Visual Dashboard
+├── pipeline3_hyperseg.py          # [PIPELINE 3] Ultra-Fast Cascade Hybrid CLI: train | run (--fast-seg) | onboard | calibrate-bg
+├── compare_pipelines.py           # [COMPARER]   2-Way or 3-Way mAP, Dark-Light, Latency & Visual Dashboard
 ├── generate_synthetic_boxes.py    # [DATA GEN]   Multi-worker 3D Factory RGB-D Generator (pallets+shadows)
 ├── PIPELINE1_REPORT.md            # Engineering report: Pipeline 1 fixes, strengths & weaknesses
 ├── PIPELINE2_REPORT.md            # Engineering report: Pipeline 2 vs Pipeline 1 & SOTA benchmarks
+├── PIPELINE3_REPORT.md            # Engineering report: Pipeline 3 (HyperSeg-RGBD) 3-way speed & accuracy benchmarks
 │
 ├── bin_picking/
-│   ├── config.py                  # Dataclass configs for Phase 1, Pipeline 1, Pipeline 2, PickOrder, Grasp
+│   ├── config.py                  # Dataclass configs for Phase 1, Pipelines 1-3, PickOrder & Grasp
 │   ├── types.py                   # Strongly typed NDArray dataclasses & PipelineStatus enum
 │   ├── pipeline.py                # Roadmap1Pipeline orchestrator (swappable Phase 2A backend)
-│   ├── cli_common.py              # Shared CLI helpers for pipeline1_rfdetr.py & pipeline2_dualstream.py
+│   ├── cli_common.py              # Shared CLI helpers for pipeline1_rfdetr, pipeline2_dualstream & pipeline3_hyperseg
 │   ├── utils.py                   # Shared device, checkpoint, depth-mask & Hand-Eye utilities
 │   ├── visualization.py           # Comparison & 2x2 dashboard viewer + artifact exporter
 │   ├── camera/                    # RealSenseD435Camera (Stop-and-Shoot) & OfflineSampleCamera
@@ -89,24 +95,25 @@ Modular Python framework implementing **Roadmap 1** for eye-in-hand Intel RealSe
 │   ├── training/
 │   │   └── trainer.py             # Pipeline 1 trainer (official RF-DETR layer-wise ViT LR + multi-scale)
 │   ├── pipeline2/                 # Pipeline 2 encapsulated package (100% Commercial-Safe Pure PyTorch)
-│   │   ├── model.py               # DualStreamRGBDNet (ConvNeXt/ResNet + 5ch Geom + CrossModalGate + 64x64 RoI)
-│   │   ├── loss.py                # TAL + Smooth QFL + CIoU + Boundary-Weighted 64x64 RoI Mask + Aux Seam
+│   │   ├── model.py               # DualStreamRGBDNet (ConvNeXt/ResNet + 5ch Geom + CrossModalGate + Guided 64x64 RoI)
+│   │   ├── loss.py                # TAL + Smooth QFL + CIoU + Neighbor-Spillover 64x64 RoI Mask + Aux Seam
 │   │   ├── segmenter.py           # DualStreamRGBDSegmenter (drop-in Phase 2A backend)
 │   │   └── trainer.py             # Pipeline 2 trainer (dual modality dropout + rect multi-scale + replay)
+│   ├── pipeline3/                 # Pipeline 3 encapsulated package (Ultra-Fast Cascade Hybrid, 100% BSD-3/Own IP)
+│   │   ├── model.py               # HyperSegRGBDNet (ResNet + 5ch Geom + RepPAN + AIFI + DFL + Stage-2 Cascade + Stride-2/4 Mask)
+│   │   ├── loss.py                # Stage-1 TAL+QFL+DFL + Stage-2 Cascade Box/IoU + Stride-2/4 Neighbor-Spillover Mask
+│   │   ├── segmenter.py           # HyperSegRGBDSegmenter (auto deploy-folded FP16 Tensor-Core inference)
+│   │   └── trainer.py             # Pipeline 3 trainer (15% RGB blackout + 18% depth dropout + rect multi-scale)
 │   └── stages/
 │       ├── segmentation.py        # Phase 2A interface: ClassAgnosticSegmenter
 │       ├── rgbd_geometry.py       # Distance-invariant rel-depth/normals/3D-edges + seam split + 3D guardrails
 │       ├── mask_postprocess.py    # Shared batched TTA consensus, Mask-NMS & 3D physical filtering
 │       ├── rfdetr_rgbd.py         # Pipeline 1 backend: Apache 2.0 RF-DETR-Seg RGB-D
-│       ├── uois_net_3d.py         # Fallback backend: MIT UOIS-Net-3D
 │       ├── pick_order.py          # Phase 2B interface: PickOrderSelector
-│       ├── direct_visibility.py   # Phase 2B: Direct Visibility Head (3D geometric + neural MLP)
+│       ├── direct_visibility.py   # Phase 2B: Direct Visibility Head (3D geometric + optional neural MLP)
 │       └── suction_grasp.py       # Phase 3: Centroid + PCA Surface Normal 6-DoF suction grasps
 │
-├── run_phase1.py                  # Phase 1 standalone CLI
-├── run_roadmap1.py                # Unified Roadmap 1 CLI (--seg-backend rfdetr_rgbd | dualstream_rgbd | uois)
-├── train_rfdetr_rgbd.py           # Direct Pipeline 1 training CLI (legacy alias)
-├── onboard_site.py                # Direct Site Commissioning CLI (legacy alias)
+├── run_phase1.py                  # Phase 1 standalone hardware diagnostic (D435 + PromptDA + Quality Gate)
 ├── requirements.txt               # Core dependencies (Training PC & Offline Inference, Windows/Linux)
 ├── requirements-camera.txt        # Core + Intel RealSense SDK (pyrealsense2) for live D435 machines
 ├── pyproject.toml                 # Package & linter configuration (extras: [camera], [dev])
@@ -171,42 +178,43 @@ python -c "import torch, transformers, rfdetr, cv2, bin_picking; print('torch:',
 python generate_synthetic_boxes.py --num-train 5000 --num-val 500 --workers 8 --out data/synth_boxes
 ```
 
-### 2. Train Pipeline 1 (RF-DETR-RGBD) & Pipeline 2 (DualStream-RGBD) on RTX A4000
+### 2. Train All 3 Pipelines on RTX A4000
 ```powershell
 # Pipeline 1: Apache 2.0 RF-DETR-RGBD (7-ch RGB + Rel-Depth + 3D Normals + RGB-dropout)
-python pipeline1_rfdetr.py train --train-data data/synth_boxes --variant small --epochs 35 --batch-size 8 --grad-accum 2 --out checkpoints/p1_rfdetr
+python pipeline1_rfdetr.py train --train-data data/synth_boxes --variant small --epochs 35 --batch-size 8 --grad-accum 2 --out checkpoints/p1_base
 
 # Pipeline 2: DualStream Cross-Gated RGB-D (8-ch + Guided 64x64 RoI MaskNet)
-python pipeline2_dualstream.py train --train-data data/synth_boxes --variant base --epochs 40 --batch-size 8 --grad-accum 2 --out checkpoints/p2_dualstream
+python pipeline2_dualstream.py train --train-data data/synth_boxes --variant base --epochs 40 --batch-size 8 --grad-accum 2 --out checkpoints/p2_base
+
+# Pipeline 3: Ultra-Fast Cascade Hybrid HyperSeg-RGBD (turbo=ResNet18, base=ResNet34, pro=640x480)
+python pipeline3_hyperseg.py train --train-data data/synth_boxes --variant base --epochs 40 --batch-size 8 --grad-accum 2 --out checkpoints/p3_base
 ```
 
-### 3. Head-to-Head Benchmark Both Pipelines
+### 3. 3-Way Head-to-Head Benchmark
 ```powershell
-python compare_pipelines.py --p1-ckpt checkpoints/p1_rfdetr/best.pt --p2-ckpt checkpoints/p2_dualstream/best.pt --val-data data/synth_boxes --tta 4 --out outputs/compare
+python compare_pipelines.py --p1-ckpt checkpoints/p1_base/best.pt --p2-ckpt checkpoints/p2_base/best.pt --p3-ckpt checkpoints/p3_base/best.pt --val-data data/synth_boxes --tta 4 --out outputs/compare_3way
 ```
 
-### 4. On-Site Factory Commissioning (RealSense D435)
+### 4. On-Site Factory Commissioning & Live Deployment (RealSense D435)
 ```powershell
 # 1-second empty-pallet reference depth calibration (eliminates pallet false positives)
 python pipeline1_rfdetr.py calibrate-bg --out cell1_empty_bg.png
 
-# 5-minute SAM 2 site capture + 50% replay-buffered fine-tune (works for both pipelines)
-python pipeline1_rfdetr.py onboard --site-dir data/site_cell1 --num-frames 30 --train --base-checkpoint checkpoints/p1_rfdetr/best.pt --replay-data data/synth_boxes --out-ckpt checkpoints/p1_site
-python pipeline2_dualstream.py onboard --site-dir data/site_cell1 --num-frames 30 --train --base-checkpoint checkpoints/p2_dualstream/best.pt --replay-data data/synth_boxes --out-ckpt checkpoints/p2_site
+# 5-minute SAM 2 site capture + 50% replay-buffered fine-tune (works for all 3 pipelines)
+python pipeline1_rfdetr.py onboard --site-dir data/site_cell1 --num-frames 30 --train --base-checkpoint checkpoints/p1_base/best.pt --replay-data data/synth_boxes --out-ckpt checkpoints/p1_site
+python pipeline2_dualstream.py onboard --site-dir data/site_cell1 --num-frames 30 --train --base-checkpoint checkpoints/p2_base/best.pt --replay-data data/synth_boxes --out-ckpt checkpoints/p2_site
+python pipeline3_hyperseg.py onboard --site-dir data/site_cell1 --num-frames 30 --train --base-checkpoint checkpoints/p3_base/best.pt --replay-data data/synth_boxes --out-ckpt checkpoints/p3_site
 
-# Live D435 inference with 4-view TTA + 3D physical guardrails
+# Live D435 inference with 4-view TTA + 3D physical guardrails (or max-FPS --fast-seg on Pipeline 3)
 python pipeline1_rfdetr.py run --weights checkpoints/p1_site/best.pt --tta 4 --bg-depth cell1_empty_bg.png
 python pipeline2_dualstream.py run --weights checkpoints/p2_site/best.pt --tta 4 --bg-depth cell1_empty_bg.png
+python pipeline3_hyperseg.py run --weights checkpoints/p3_site/best.pt --fast-seg
 ```
 
-### Phase 1 only or Unified CLI
+### Phase 1 Hardware Diagnostic Only
 ```powershell
-# Phase 1 only (Capture -> PromptDA -> Quality Gate)
+# Phase 1 only (RealSense D435 Capture -> PromptDA Depth Repair -> Quality Gate)
 python run_phase1.py
-
-# Unified Roadmap 1 CLI (--seg-backend rfdetr_rgbd | dualstream_rgbd | uois)
-python run_roadmap1.py --seg-backend rfdetr_rgbd --seg-weights checkpoints/p1_site/best.pt --tta 4
-python run_roadmap1.py --offline --seg-backend dualstream_rgbd --seg-weights checkpoints/p2_site/best.pt
 ```
 
 ### Multi-pose use (production)
@@ -227,5 +235,5 @@ with Roadmap1Pipeline(PipelineConfig()) as pipe:   # camera + models start once
 ## Roadmap Status
 
 - [x] **Phase 1:** Eye-in-Hand RealSense D435 Stop-and-Shoot capture + PromptDA depth repair + CPC/consistency quality gate
-- [x] **Phase 2:** Dual commercial-safe RGB-D carton segmentation (**Pipeline 1: RF-DETR-RGBD**, **Pipeline 2: DualStream-RGBD**, plus **UOIS-Net-3D** fallback) + shared 3D guardrails & **Direct Visibility Head** pick-order selection
+- [x] **Phase 2:** Three commercial-safe RGB-D carton segmentation pipelines (**Pipeline 1: RF-DETR-RGBD**, **Pipeline 2: DualStream-RGBD**, **Pipeline 3: HyperSeg-RGBD**) + shared 3D guardrails & **Direct Visibility Head** pick-order selection
 - [x] **Phase 3:** Centroid + PCA surface normal 6-DoF suction grasp synthesis + contact-patch quality gating + optional Hand-Eye (`base_T_ee @ ee_T_cam`) transform

@@ -127,7 +127,7 @@ def render_segmentation_overlay(
     segmentation: SegmentationResult,
     pick_order: Optional[PickOrderResult] = None,
 ) -> NDArray[np.uint8]:
-    """Render UOIS-Net-3D instance masks, contours, and Direct Visibility pick-order ranks."""
+    """Render carton instance masks, contours, and Direct Visibility pick-order ranks."""
     base_bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     mask = segmentation.instance_mask
     ids = [int(i) for i in np.unique(mask) if i > 0]
@@ -309,7 +309,7 @@ def build_comparison_panel(output: Phase1Output) -> NDArray[np.uint8]:
 
 def build_roadmap1_panel(output: Roadmap1Output) -> NDArray[np.uint8]:
     """Build a 2x2 Roadmap 1 dashboard:
-    Top    : RGB + Suction Grasps & Normals | UOIS-Net-3D Cartons + Direct Visibility Rank
+    Top    : RGB + Suction Grasps & Normals | Carton Instance Masks + Direct Visibility Rank
     Bottom : Raw Depth (black = void)       | PromptDA Repaired Depth
     """
     raw_d = output.frame.raw_depth_m

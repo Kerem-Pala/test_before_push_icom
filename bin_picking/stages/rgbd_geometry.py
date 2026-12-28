@@ -232,7 +232,7 @@ def build_rgbd_tensor(
     rel_depth_clip_m: float = 0.15,
     drop_depth: bool = False,
 ) -> torch.Tensor:
-    """Build a ``(C, H_t, W_t)`` float32 model input tensor for Pipeline 1 & Pipeline 2."""
+    """Build a ``(C, H_t, W_t)`` float32 model input tensor for Pipelines 1, 2 & 3."""
     th, tw = target_hw
     channels = channels_for_geometry_mode(mode)
 

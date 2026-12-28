@@ -69,7 +69,7 @@ class DualStreamRGBDSegmenter(ClassAgnosticSegmenter):
                 raw_bg.shape[0],
             )
 
-        ckpt_path = self.config.dualstream_checkpoint or self.config.rfdetr_checkpoint
+        ckpt_path = self.config.dualstream_checkpoint
         if ckpt_path is None:
             logger.warning(
                 "No trained Pipeline 2 checkpoint provided; initializing untrained DualStream-%s "

@@ -1,10 +1,11 @@
 """Shared RGB-D mask post-processing, batched TTA helpers, and 3D factory guardrails.
 
-Single source of truth shared between Pipeline 1 (``RFDETRRGBDSegmenter``) and
-Pipeline 2 (``DualStreamRGBDSegmenter``) so both pipelines receive identical,
-zero-duplication TTA consensus (supporting both boolean and soft-probability masks),
-Mask-NMS, interior pinhole/spur cleanup, depth-consistent overlap resolution,
-3D seam/ramp splitting, and deterministic 3D physical carton guardrails.
+Single source of truth shared across Pipeline 1 (``RFDETRRGBDSegmenter``),
+Pipeline 2 (``DualStreamRGBDSegmenter``), and Pipeline 3 (``HyperSegRGBDSegmenter``)
+so all three pipelines receive identical, zero-duplication TTA consensus (supporting
+both boolean and soft-probability masks), Mask-NMS, interior pinhole/spur cleanup,
+depth-consistent overlap resolution, 3D seam/ramp splitting, and deterministic 3D
+physical carton guardrails.
 """
 
 from __future__ import annotations

@@ -107,31 +107,43 @@ class SegmentationConfig:
 
     Supports three commercially safe backends (select via ``backend``):
     - ``"rfdetr_rgbd"`` (Pipeline 1, Apache 2.0): Fine-tuned RF-DETR-Seg (DINOv2)
-      with distance-invariant RGB-D / surface-normal fusion + 3D guardrails.
-    - ``"dualstream_rgbd"`` (Pipeline 2, BSD-3/MIT/Own IP): Dual-Stream Cross-Gated
-      ConvNeXt/ResNet34 RGB + 5-ch Pure-Geometry Multi-Scale Prototype Segmenter.
-    - ``"uois"`` (MIT): Zero-shot UOIS-Net-3D (DSN + Mean-Shift + RRN).
+      with 7-ch distance-invariant RGB-D / surface-normal fusion + 3D guardrails.
+    - ``"dualstream_rgbd"`` (Pipeline 2, BSD-3/Own IP): Dual-Stream Cross-Gated
+      ConvNeXt/ResNet34 RGB + 5-ch Pure-Geometry + Guided 64x64 RoI MaskNet.
+    - ``"hyperseg_rgbd"`` (Pipeline 3, BSD-3/Own IP): Ultra-Fast Cascade Hybrid
+      ResNet18/34 + 5-ch Geometry + deploy-folded RepPAN + AIFI + Stride-2/4 Mask Head.
     """
 
-    backend: str = "rfdetr_rgbd"  # "rfdetr_rgbd" (P1), "dualstream_rgbd" (P2), or "uois"
+    backend: str = "rfdetr_rgbd"  # "rfdetr_rgbd" (P1), "dualstream_rgbd" (P2), or "hyperseg_rgbd" (P3)
 
-    # --- Pipeline 2 Dual-Stream Cross-Gated RGB-D settings ---
-    dualstream_variant: str = "base"  # "lite" (ResNet34 ~11ms), "base" (ConvNeXt-Tiny ~16ms), "large" (ConvNeXt-Small)
-    dualstream_checkpoint: Optional[str] = None  # Path to trained Pipeline 2 best.pt
-    dualstream_input_hw: Optional[tuple[int, int]] = None  # None -> checkpoint / default (480, 640)
-    dualstream_box_nms_iou: float = 0.55  # Box-level NMS threshold before Mask-NMS
-
-    # --- Apache 2.0 RF-DETR-RGBD settings ---
-    rfdetr_variant: str = "small"  # "nano" (312px), "small" (384px), "medium" (432px), "large" (504px)
-    rfdetr_checkpoint: Optional[str] = None  # Path to trained best.pt (None -> COCO zero-shot fallback)
-    rfdetr_resolution: Optional[int] = None  # None -> variant default
-    geometry_mode: str = "rgbd_geom"  # "rgb" (3ch), "rgbd_rel" (4ch), "rgbd_geom" (7ch, recommended)
+    # --- Shared Segmentation Settings (Pipelines 1, 2 & 3) ---
+    device: str = "auto"  # "auto", "cuda", or "cpu"
+    use_repaired_depth: bool = True  # Feed PromptDA repaired depth (falls back to filtered if False)
     rel_depth_clip_m: float = 0.15  # Clip range for distance-invariant local relative depth
     score_threshold: float = 0.45  # Confidence threshold for keeping detections
-    mask_nms_iou: float = 0.65  # Deduplicate overlapping query masks
+    mask_nms_iou: float = 0.65  # Deduplicate overlapping instance masks
+    min_pixels_thresh: int = 500  # Minimum carton mask area in pixels
     use_amp_on_cuda: bool = True  # Use bf16/fp16 autocast on RTX 3060 / A4000
     tta_views: int = 1  # Stop-and-Shoot multi-view TTA: 1 (fast), 2 (+hflip), or 4 (all flips)
     tta_min_votes: Optional[int] = None  # None -> 1 for <=2 views, 2 for 4 views (kills background FPs)
+
+    # --- Pipeline 1 RF-DETR-RGBD (Apache 2.0) settings ---
+    rfdetr_variant: str = "small"  # "nano" (312px), "small" (384px), "medium" (432px), "large" (504px)
+    rfdetr_checkpoint: Optional[str] = None  # Path to trained Pipeline 1 best.pt (None -> COCO zero-shot)
+    rfdetr_resolution: Optional[int] = None  # None -> variant default
+    geometry_mode: str = "rgbd_geom"  # "rgb" (3ch), "rgbd_rel" (4ch), "rgbd_geom" (7ch, recommended)
+
+    # --- Pipeline 2 Dual-Stream Cross-Gated RGB-D settings ---
+    dualstream_variant: str = "base"  # "lite" (ResNet34), "base" (ConvNeXt-Tiny), "large" (ConvNeXt-Small)
+    dualstream_checkpoint: Optional[str] = None  # Path to trained Pipeline 2 best.pt
+    dualstream_input_hw: Optional[tuple[int, int]] = None  # None -> checkpoint / variant default
+    dualstream_box_nms_iou: float = 0.55  # Box-level NMS threshold before Mask-NMS
+
+    # --- Pipeline 3 HyperSeg-RGBD (Cascade Hybrid + Stride-2/4 3D-Guided RoI) settings ---
+    hyperseg_variant: str = "base"  # "turbo" (ResNet18), "base" (ResNet34 @ 512x384), "pro" (640x480)
+    hyperseg_checkpoint: Optional[str] = None  # Path to trained Pipeline 3 best.pt
+    hyperseg_input_hw: Optional[tuple[int, int]] = None  # None -> checkpoint / variant default
+    hyperseg_box_nms_iou: float = 0.55  # Box-level NMS threshold before Mask-NMS
 
     # --- Zero-training 3D Seam Splitting, Rim Trimming & Factory Physical Guardrails ---
     enable_seam_split: bool = True  # Split merged stacked layers with > 2.5 cm internal step
@@ -148,43 +160,6 @@ class SegmentationConfig:
     background_depth_path: Optional[str] = None  # Optional 16-bit mm PNG of empty pallet/conveyor
     bg_height_margin_m: float = 0.025  # Mask must rise >= 2.5 cm above recorded empty-pallet depth
     roi_polygon_norm: Optional[list[tuple[float, float]]] = None  # Optional normalized 2D pallet ROI
-
-    # --- MIT UOIS-Net-3D settings (used when backend="uois") ---
-    checkpoint_dir: str = "checkpoints/uois"
-    dsn_checkpoint: str = "DepthSeedingNetwork_3D_TOD_checkpoint.pth"
-    rrn_checkpoint: str = "RRN_OID_checkpoint.pth"
-    auto_download: bool = True  # Download official MIT weights archive if missing
-    device: str = "auto"  # "auto", "cuda", or "cpu"
-    feature_dim: int = 64  # Must match official checkpoints (64)
-
-    # Working resolution: UOIS-Net-3D was trained at 480x640 with 4x 2x2 pooling (stride 16).
-    # Standard RealSense 640x480 & 848x480 run at native resolution (no scaling).
-    processing_height: Optional[int] = 480
-    use_repaired_depth: bool = True  # Feed PromptDA repaired depth (falls back to filtered if False)
-    use_rrn: bool = True  # Run RGB Region Refinement Network on DSN crops
-
-    # DSN 3D Mean-Shift clustering parameters (chrisdxie/uois defaults)
-    max_gms_iters: int = 10
-    epsilon: float = 0.05  # Connected-component merge distance in meters (5 cm)
-    sigma: float = 0.02  # Gaussian bandwidth in meters (2 cm)
-    num_seeds: int = 200
-    subsample_factor: int = 5
-    min_pixels_thresh: int = 500  # Minimum object area at processing resolution
-    random_seed: Optional[int] = 0  # Deterministic seed selection (None for stochastic)
-
-    # Initial Mask Processor (IMP) & RRN crop refinement parameters
-    padding_percentage: float = 0.25
-    rrn_input_size: int = 224
-    rrn_threshold: float = 0.5
-    rrn_batch_size: int = 20
-    use_open_close_morphology: bool = True
-    open_close_ksize: int = 9
-    use_largest_connected_component: bool = True
-    final_close_morphology: Optional[bool] = None  # None -> auto ('TableTop_v5' in rrn_checkpoint)
-
-    # Cardboard pallet fallback: if DSN classifies a wall-to-wall box layer as table
-    # and finds 0 object pixels, optionally cluster table+object pixels above min_depth.
-    fallback_include_table_if_empty: bool = False
 
 
 @dataclass

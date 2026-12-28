@@ -1,6 +1,6 @@
-"""Head-to-Head Comparer: Pipeline 1 (RF-DETR-RGBD) vs Pipeline 2 (DualStream-RGBD).
+"""Head-to-Head Comparer: Pipeline 1 (RF-DETR-RGBD) vs Pipeline 2 (DualStream-RGBD) vs Pipeline 3 (HyperSeg-RGBD).
 
-Runs BOTH pipelines on the exact same validation dataset and/or exact same RealSense D435
+Runs 2 or all 3 pipelines on the exact same validation dataset and/or exact same RealSense D435
 frame to produce:
   1. Quantitative side-by-side table & JSON report:
      - Box mAP50, Mask mAP50, Mask mAP50-95 (exact COCO 101-point)
@@ -8,15 +8,12 @@ frame to produce:
      - Harsh Low-Light / Blackout Resilience (Mask mAP50 at 12% brightness!)
      - Warmed-up GPU Latency (ms) & Throughput (FPS)
      - Model Parameters (M) & Checkpoint Size (MB)
-  2. Side-by-side high-res visual comparison dashboard PNG showing both pipelines'
+  2. Side-by-side high-res visual comparison dashboard PNG showing each pipeline's
      segmentation masks, Direct Visibility pick order (#1..#N), and 6-DoF suction grasps.
 
 Usage:
-    # Full quantitative + visual comparison on a COCO RGB-D validation dataset
-    python compare_pipelines.py --p1-ckpt checkpoints/p1_rfdetr/best.pt --p2-ckpt checkpoints/p2_dualstream/best.pt --val-data data/synth_boxes_v2 --out outputs/compare
-
-    # Visual side-by-side comparison on a saved D435 capture (or live RealSense with --live)
-    python compare_pipelines.py --p1-ckpt checkpoints/p1_site/best.pt --p2-ckpt checkpoints/p2_site/best.pt --rgb-path outputs/capture/rgb.png --depth-path outputs/capture/filtered_depth_mm.png --out outputs/compare
+    # 3-way quantitative + visual comparison on a COCO RGB-D validation dataset
+    python compare_pipelines.py --p1-ckpt checkpoints/p1_base/best.pt --p2-ckpt checkpoints/p2_base/best.pt --p3-ckpt checkpoints/p3_base/best.pt --val-data data/synth_boxes --out outputs/compare
 """
 
 from __future__ import annotations
@@ -51,9 +48,10 @@ from bin_picking.data.coco_rgbd import (
 from bin_picking.pipeline import Roadmap1Pipeline
 from bin_picking.pipeline2.model import build_dualstream_model, decode_dualstream_outputs
 from bin_picking.pipeline2.trainer import _cxcywh_norm_to_xyxy_px as _p2_cxcywh_to_xyxy
+from bin_picking.pipeline3.model import build_hyperseg_model, decode_hyperseg_outputs
 from bin_picking.stages.rfdetr_rgbd import build_rfdetr_rgbd_model
 from bin_picking.training.trainer import _cxcywh_norm_to_xyxy_px as _p1_cxcywh_to_xyxy
-from bin_picking.types import DepthRepairResult, RGBDFrame
+from bin_picking.types import RGBDFrame
 from bin_picking.utils import preferred_amp_dtype, resolve_torch_device
 from bin_picking.visualization import (
     _add_label,
@@ -271,6 +269,109 @@ def _benchmark_pipeline2(
     }
 
 
+@torch.inference_mode()
+def _benchmark_pipeline3(
+    ckpt_path: str,
+    val_dir: str,
+    device: str,
+    amp_dtype: Optional[torch.dtype],
+    batch_size: int = 4,
+    score_thr: float = 0.05,
+    test_dark: bool = True,
+) -> dict[str, Any]:
+    # Deploy-folded Conv+BN & RepConvBlock + FP16 Tensor Cores for true production inference timing!
+    if device.startswith("cuda"):
+        torch.backends.cudnn.benchmark = True
+    p3_amp = torch.float16 if (device.startswith("cuda") and amp_dtype is not None) else amp_dtype
+    model, meta = build_hyperseg_model(
+        geometry_mode=None, device=device, checkpoint_path=ckpt_path, pretrained_backbone=False, deploy=True
+    )
+    model.eval()
+    ih, iw = int(meta["input_hw"][0]), int(meta["input_hw"][1])
+    geom_mode = str(meta["geometry_mode"])
+    in_ch = 8 if geom_mode == "rgbd_dual" else 7
+
+    val_ds = RGBDCocoDataset(
+        val_dir,
+        split="val",
+        resolution=(ih, iw),
+        geometry_mode=geom_mode,
+        rel_depth_clip_m=float(meta.get("rel_depth_clip_m", 0.15)),
+        augment=False,
+        single_class=(int(meta.get("num_classes", 1)) == 1),
+    )
+    val_loader = DataLoader(val_ds, batch_size=min(batch_size, max(1, len(val_ds))), shuffle=False, collate_fn=collate_rfdetr_batch)
+    amp_ctx = torch.amp.autocast(device_type="cuda", dtype=p3_amp) if p3_amp is not None else contextlib.nullcontext()
+
+    # Warmed-up single-frame latency benchmark (includes 12-box Stage-2 Cascade Box + Stride-2/4 Mask Head!)
+    dummy = torch.zeros((1, in_ch, ih, iw), device=device)
+    dummy_rois = torch.tensor([[0.0, iw * 0.1, ih * 0.1, iw * 0.4, ih * 0.4]] * 12, device=device, dtype=torch.float32)
+    for _ in range(8):
+        with amp_ctx:
+            o = model(dummy, return_aux=False)
+            rb, _ = model.cascade_head.refine_boxes(o["feat_s4"], o["rel_depth_p4"], dummy_rois, (ih, iw))
+            _ = model.cascade_head.predict_roi_masks(o["feat_s4"], o["feat_s2"], o["rel_depth_p4"], dummy_rois, orig_boxes=rb)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    n_runs = 30
+    t0 = time.perf_counter()
+    for _ in range(n_runs):
+        with amp_ctx:
+            o = model(dummy, return_aux=False)
+            rb, _ = model.cascade_head.refine_boxes(o["feat_s4"], o["rel_depth_p4"], dummy_rois, (ih, iw))
+            _ = model.cascade_head.predict_roi_masks(o["feat_s4"], o["feat_s2"], o["rel_depth_p4"], dummy_rois, orig_boxes=rb)
+    if device.startswith("cuda"):
+        torch.cuda.synchronize()
+    lat_ms = (time.perf_counter() - t0) * 1000.0 / n_runs
+
+    def _run_eval(dark_scale: Optional[float] = None) -> dict[str, float]:
+        preds_all, gts_all = [], []
+        for images, targets in val_loader:
+            images = images.to(device)
+            if dark_scale is not None:
+                images = images.clone()
+                images[:, :3] = images[:, :3] * dark_scale - 1.6 * (1.0 - dark_scale)
+            with amp_ctx:
+                out = model(images, return_aux=False)
+                results = decode_hyperseg_outputs(
+                    out, target_sizes_hw=[(ih, iw)] * images.shape[0], model=model, score_threshold=score_thr
+                )
+            for rd, tgt in zip(results, targets):
+                preds_all.append({
+                    "boxes": rd["boxes"].detach().float().cpu().numpy(),
+                    "masks": rd["masks"].detach().cpu().numpy().astype(bool),
+                    "scores": rd["scores"].detach().float().cpu().numpy(),
+                    "labels": rd["labels"].detach().cpu().numpy(),
+                })
+                gts_all.append({
+                    "boxes": _p2_cxcywh_to_xyxy(tgt["boxes"].numpy(), ih, iw),
+                    "masks": tgt["masks"].numpy().astype(bool),
+                    "labels": tgt["labels"].numpy(),
+                })
+        m = evaluate_instance_segmentation(preds_all, gts_all)
+        empty_fps = [int(np.count_nonzero(p["scores"] >= 0.45)) for p, g in zip(preds_all, gts_all) if g["boxes"].shape[0] == 0]
+        if empty_fps:
+            m["empty_bg_fp_per_img"] = float(np.mean(empty_fps))
+        return m
+
+    clean_m = _run_eval(dark_scale=None)
+    dark_m = _run_eval(dark_scale=0.12) if test_dark else {}
+
+    return {
+        "name": f"Pipeline 3 (HyperSeg-{meta['variant']}-{geom_mode})",
+        "input_shape": f"{in_ch}ch @ {iw}x{ih}",
+        "params_m": round(_count_params_m(model), 2),
+        "ckpt_mb": round(_ckpt_size_mb(ckpt_path), 1),
+        "latency_ms": round(lat_ms, 2),
+        "fps": round(1000.0 / max(lat_ms, 1e-3), 1),
+        "box_map50": round(clean_m["box_map50"] * 100.0, 2),
+        "mask_map50": round(clean_m["mask_map50"] * 100.0, 2),
+        "mask_map50_95": round(clean_m["mask_map50_95"] * 100.0, 2),
+        "dark_mask_map50": round(dark_m.get("mask_map50", 0.0) * 100.0, 2) if dark_m else None,
+        "empty_bg_fp_per_img": round(clean_m["empty_bg_fp_per_img"], 3) if "empty_bg_fp_per_img" in clean_m else None,
+    }
+
+
 def _load_visual_frame(args: argparse.Namespace) -> Optional[RGBDFrame]:
     if args.live:
         cam = RealSenseD435Camera(CameraConfig(width=848, height=480, fps=30))
@@ -318,8 +419,9 @@ def _load_visual_frame(args: argparse.Namespace) -> Optional[RGBDFrame]:
 
 def _run_visual_comparison(
     frame: RGBDFrame,
-    p1_ckpt: str,
-    p2_ckpt: str,
+    p1_ckpt: Optional[str],
+    p2_ckpt: Optional[str],
+    p3_ckpt: Optional[str],
     args: argparse.Namespace,
     out_dir: Path,
 ) -> dict[str, Any]:
@@ -332,28 +434,19 @@ def _run_visual_comparison(
         enable_3d_physics_filter=True,
         device=args.device,
     )
-    pipe1 = Roadmap1Pipeline(
-        config=PipelineConfig(
-            depth_repair=DepthRepairConfig(device=args.device),
-            segmentation=SegmentationConfig(backend="rfdetr_rgbd", rfdetr_checkpoint=p1_ckpt, **base_kwargs),
-            pick_order=PickOrderConfig(device=args.device),
-            suction_grasp=SuctionGraspConfig(),
+    specs: list[tuple[str, str, SegmentationConfig]] = []
+    if p1_ckpt:
+        specs.append(
+            ("pipeline1", "PIPELINE 1 (RF-DETR-RGBD)", SegmentationConfig(backend="rfdetr_rgbd", rfdetr_checkpoint=p1_ckpt, **base_kwargs))
         )
-    )
-    pipe2 = Roadmap1Pipeline(
-        config=PipelineConfig(
-            depth_repair=DepthRepairConfig(device=args.device),
-            segmentation=SegmentationConfig(backend="dualstream_rgbd", dualstream_checkpoint=p2_ckpt, **base_kwargs),
-            pick_order=PickOrderConfig(device=args.device),
-            suction_grasp=SuctionGraspConfig(),
+    if p2_ckpt:
+        specs.append(
+            ("pipeline2", "PIPELINE 2 (DualStream-RGBD)", SegmentationConfig(backend="dualstream_rgbd", dualstream_checkpoint=p2_ckpt, **base_kwargs))
         )
-    )
-
-    pipe1.warmup(run_inference=True, full_pipeline=True, skip_depth_repair=args.skip_depth_repair)
-    out1 = pipe1.process_frame(frame, skip_depth_repair=args.skip_depth_repair)
-
-    pipe2.warmup(run_inference=True, full_pipeline=True, skip_depth_repair=args.skip_depth_repair)
-    out2 = pipe2.process_frame(frame, skip_depth_repair=args.skip_depth_repair)
+    if p3_ckpt:
+        specs.append(
+            ("pipeline3", "PIPELINE 3 (HyperSeg-RGBD)", SegmentationConfig(backend="hyperseg_rgbd", hyperseg_checkpoint=p3_ckpt, **base_kwargs))
+        )
 
     def _row_for(out: Any, title: str) -> np.ndarray:
         seg_vis = render_segmentation_overlay(out.frame.rgb, out.segmentation, out.pick_order)
@@ -372,8 +465,31 @@ def _run_visual_comparison(
         right = _add_label(grasp_vis, f"{title} | Suction Centroid + 3D Normal", best_txt)
         return np.hstack([left, right])
 
-    grid = np.vstack([_row_for(out1, "PIPELINE 1 (RF-DETR-RGBD)"), _row_for(out2, "PIPELINE 2 (DualStream-RGBD)")])
-    scale = min(1.0, 1680.0 / grid.shape[1], 1020.0 / grid.shape[0])
+    rows_img: list[np.ndarray] = []
+    vis_summary: dict[str, Any] = {"frame_source": frame.source}
+    for key, title, seg_cfg in specs:
+        pipe = Roadmap1Pipeline(
+            config=PipelineConfig(
+                depth_repair=DepthRepairConfig(device=args.device),
+                segmentation=seg_cfg,
+                pick_order=PickOrderConfig(device=args.device),
+                suction_grasp=SuctionGraspConfig(),
+            )
+        )
+        pipe.warmup(run_inference=True, full_pipeline=True, skip_depth_repair=args.skip_depth_repair)
+        out = pipe.process_frame(frame, skip_depth_repair=args.skip_depth_repair)
+        rows_img.append(_row_for(out, title))
+        vis_summary[f"{key}_boxes"] = out.segmentation.num_instances
+        vis_summary[f"{key}_inf_ms"] = round(out.segmentation.inference_ms, 2)
+        vis_summary[f"{key}_total_ms"] = round(out.segmentation.total_ms, 1)
+        vis_summary[f"{key}_best_z_m"] = round(float(out.best_grasp.position_cam_m[2]), 4) if out.best_grasp else None
+        del pipe
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    grid = np.vstack(rows_img)
+    max_h = 1480.0 if len(rows_img) >= 3 else 1020.0
+    scale = min(1.0, 1680.0 / grid.shape[1], max_h / grid.shape[0])
     if scale < 1.0:
         grid = cv2.resize(grid, (int(grid.shape[1] * scale), int(grid.shape[0] * scale)), interpolation=cv2.INTER_AREA)
 
@@ -381,57 +497,59 @@ def _run_visual_comparison(
     cv2.imwrite(str(dash_path), grid)
 
     if not args.no_display:
-        cv2.imshow("Pipeline 1 vs Pipeline 2 Head-to-Head Comparison", grid)
+        cv2.imshow("Head-to-Head Pipeline Comparison", grid)
         cv2.waitKey(0)
         cv2.destroyAllWindows()
 
-    return {
-        "frame_source": frame.source,
-        "pipeline1_boxes": out1.segmentation.num_instances,
-        "pipeline1_total_ms": round(out1.segmentation.total_ms, 1),
-        "pipeline1_best_z_m": round(float(out1.best_grasp.position_cam_m[2]), 4) if out1.best_grasp else None,
-        "pipeline2_boxes": out2.segmentation.num_instances,
-        "pipeline2_total_ms": round(out2.segmentation.total_ms, 1),
-        "pipeline2_best_z_m": round(float(out2.best_grasp.position_cam_m[2]), 4) if out2.best_grasp else None,
-        "dashboard_path": str(dash_path.resolve()),
-    }
+    vis_summary["dashboard_path"] = str(dash_path.resolve())
+    return vis_summary
 
 
-def _print_table(p1: dict[str, Any], p2: dict[str, Any]) -> None:
+def _print_table(results: list[tuple[str, dict[str, Any]]]) -> None:
     def _win(k: str, higher_better: bool = True) -> str:
-        v1, v2 = p1.get(k), p2.get(k)
-        if v1 is None or v2 is None:
+        vals = [(label, r.get(k)) for label, r in results if r.get(k) is not None]
+        if len(vals) < 2:
             return "-"
-        if abs(float(v1) - float(v2)) < 1e-4:
-            return "TIE"
-        return "Pipeline 1" if ((v1 > v2) if higher_better else (v1 < v2)) else "Pipeline 2"
+        best_v = max(v for _, v in vals) if higher_better else min(v for _, v in vals)
+        winners = [lbl for lbl, v in vals if abs(float(v) - float(best_v)) < 1e-4]
+        return "TIE" if len(winners) == len(vals) else "/".join(winners)
 
-    rows = [
-        ("Architecture", p1["name"], p2["name"], "-"),
-        ("Input Tensor", p1["input_shape"], p2["input_shape"], "-"),
-        ("Box mAP50 (%)", f"{p1['box_map50']:.2f}", f"{p2['box_map50']:.2f}", _win("box_map50", True)),
-        ("Mask mAP50 (%)", f"{p1['mask_map50']:.2f}", f"{p2['mask_map50']:.2f}", _win("mask_map50", True)),
-        ("Mask mAP50-95 (%)", f"{p1['mask_map50_95']:.2f}", f"{p2['mask_map50_95']:.2f}", _win("mask_map50_95", True)),
-        ("Dark-Light Mask mAP50 (%)", str(p1["dark_mask_map50"]), str(p2["dark_mask_map50"]), _win("dark_mask_map50", True)),
-        ("Empty-Pallet BG FP/img", str(p1["empty_bg_fp_per_img"]), str(p2["empty_bg_fp_per_img"]), _win("empty_bg_fp_per_img", False)),
-        ("Warmed GPU Latency (ms)", f"{p1['latency_ms']:.2f}", f"{p2['latency_ms']:.2f}", _win("latency_ms", False)),
-        ("Throughput (FPS)", f"{p1['fps']:.1f}", f"{p2['fps']:.1f}", _win("fps", True)),
-        ("Parameters (M)", f"{p1['params_m']:.2f}", f"{p2['params_m']:.2f}", _win("params_m", False)),
-        ("Checkpoint Size (MB)", f"{p1['ckpt_mb']:.1f}", f"{p2['ckpt_mb']:.1f}", _win("ckpt_mb", False)),
+    metric_specs: list[tuple[str, str, Optional[bool], str]] = [
+        ("Architecture", "name", None, "{}"),
+        ("Input Tensor", "input_shape", None, "{}"),
+        ("Box mAP50 (%)", "box_map50", True, "{:.2f}"),
+        ("Mask mAP50 (%)", "mask_map50", True, "{:.2f}"),
+        ("Mask mAP50-95 (%)", "mask_map50_95", True, "{:.2f}"),
+        ("Dark-Light Mask mAP50 (%)", "dark_mask_map50", True, "{}"),
+        ("Empty-Pallet BG FP/img", "empty_bg_fp_per_img", False, "{}"),
+        ("Warmed GPU Latency (ms)", "latency_ms", False, "{:.2f}"),
+        ("Throughput (FPS)", "fps", True, "{:.1f}"),
+        ("Parameters (M)", "params_m", False, "{:.2f}"),
+        ("Checkpoint Size (MB)", "ckpt_mb", False, "{:.1f}"),
     ]
 
-    print("\n" + "=" * 98)
-    print(f"{'METRIC':<27} | {'PIPELINE 1 (RF-DETR)':<26} | {'PIPELINE 2 (DualStream)':<26} | {'WINNER'}")
-    print("-" * 98)
-    for label, c1, c2, w in rows:
-        print(f"{label:<27} | {c1:<26} | {c2:<26} | {w}")
-    print("=" * 98)
+    col_w = 24
+    sep_len = 27 + len(results) * (col_w + 3) + 16
+    print("\n" + "=" * sep_len)
+    hdr = f"{'METRIC':<27}" + "".join(f" | {lbl:<{col_w}}" for lbl, _ in results) + " | WINNER"
+    print(hdr)
+    print("-" * sep_len)
+    for title, key, hb, fmt in metric_specs:
+        cells = []
+        for _, r in results:
+            val = r.get(key)
+            txt = "-" if val is None else fmt.format(val)
+            cells.append(f" | {txt[:col_w]:<{col_w}}")
+        w_str = "-" if hb is None else _win(key, hb)
+        print(f"{title:<27}" + "".join(cells) + f" | {w_str}")
+    print("=" * sep_len)
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Head-to-Head Comparer: Pipeline 1 vs Pipeline 2.")
-    parser.add_argument("--p1-ckpt", required=True, help="Trained Pipeline 1 checkpoint (best.pt).")
-    parser.add_argument("--p2-ckpt", required=True, help="Trained Pipeline 2 checkpoint (best.pt).")
+    parser = argparse.ArgumentParser(description="Head-to-Head Comparer: Pipeline 1 vs Pipeline 2 vs Pipeline 3.")
+    parser.add_argument("--p1-ckpt", default=None, help="Trained Pipeline 1 checkpoint (best.pt).")
+    parser.add_argument("--p2-ckpt", default=None, help="Trained Pipeline 2 checkpoint (best.pt).")
+    parser.add_argument("--p3-ckpt", default=None, help="Trained Pipeline 3 (HyperSeg-RGBD) checkpoint (best.pt).")
     parser.add_argument("--val-data", default=None, help="COCO RGB-D validation dataset dir for exact mAP benchmark.")
     parser.add_argument("--rgb-path", default=None, help="Optional specific RGB image for visual comparison.")
     parser.add_argument("--depth-path", default=None, help="Optional 16-bit mm depth PNG for visual comparison.")
@@ -450,6 +568,8 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
     args = parse_args()
+    if not any((args.p1_ckpt, args.p2_ckpt, args.p3_ckpt)):
+        raise SystemExit("Error: provide at least one checkpoint (--p1-ckpt, --p2-ckpt, and/or --p3-ckpt).")
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -468,21 +588,35 @@ def main() -> None:
                 n_val_boxes,
                 len(val_check.images),
             )
-        p1_res = _benchmark_pipeline1(args.p1_ckpt, args.val_data, device, amp_dtype, batch_size=args.batch_size)
-        p2_res = _benchmark_pipeline2(args.p2_ckpt, args.val_data, device, amp_dtype, batch_size=args.batch_size)
-        _print_table(p1_res, p2_res)
-        report["dataset_benchmark"] = {"pipeline1": p1_res, "pipeline2": p2_res}
+        bench_rows: list[tuple[str, dict[str, Any]]] = []
+        bench_dict: dict[str, Any] = {}
+        if args.p1_ckpt:
+            p1_res = _benchmark_pipeline1(args.p1_ckpt, args.val_data, device, amp_dtype, batch_size=args.batch_size)
+            bench_rows.append(("P1 (RF-DETR)", p1_res))
+            bench_dict["pipeline1"] = p1_res
+        if args.p2_ckpt:
+            p2_res = _benchmark_pipeline2(args.p2_ckpt, args.val_data, device, amp_dtype, batch_size=args.batch_size)
+            bench_rows.append(("P2 (DualStream)", p2_res))
+            bench_dict["pipeline2"] = p2_res
+        if args.p3_ckpt:
+            p3_res = _benchmark_pipeline3(args.p3_ckpt, args.val_data, device, amp_dtype, batch_size=args.batch_size)
+            bench_rows.append(("P3 (HyperSeg)", p3_res))
+            bench_dict["pipeline3"] = p3_res
+        _print_table(bench_rows)
+        report["dataset_benchmark"] = bench_dict
 
     frame = _load_visual_frame(args)
     if frame is not None:
-        vis_res = _run_visual_comparison(frame, args.p1_ckpt, args.p2_ckpt, args, out_dir)
+        vis_res = _run_visual_comparison(frame, args.p1_ckpt, args.p2_ckpt, args.p3_ckpt, args, out_dir)
         report["visual_comparison"] = vis_res
-        print(
-            f"\nVisual Comparison ({vis_res['frame_source']}):\n"
-            f"  Pipeline 1 -> {vis_res['pipeline1_boxes']} box(es) in {vis_res['pipeline1_total_ms']} ms (best z={vis_res['pipeline1_best_z_m']} m)\n"
-            f"  Pipeline 2 -> {vis_res['pipeline2_boxes']} box(es) in {vis_res['pipeline2_total_ms']} ms (best z={vis_res['pipeline2_best_z_m']} m)\n"
-            f"  Dashboard  -> {vis_res['dashboard_path']}"
-        )
+        print(f"\nVisual Comparison ({vis_res['frame_source']}):")
+        for k, lbl in (("pipeline1", "Pipeline 1"), ("pipeline2", "Pipeline 2"), ("pipeline3", "Pipeline 3")):
+            if f"{k}_boxes" in vis_res:
+                print(
+                    f"  {lbl} -> {vis_res[f'{k}_boxes']} box(es) | inf={vis_res[f'{k}_inf_ms']} ms / "
+                    f"total={vis_res[f'{k}_total_ms']} ms (best z={vis_res[f'{k}_best_z_m']} m)"
+                )
+        print(f"  Dashboard  -> {vis_res['dashboard_path']}")
 
     report_path = out_dir / "comparison_report.json"
     report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")

@@ -15,8 +15,8 @@ shape completion:
    - Image-border truncation margin (prefers fully in-frame cartons)
 2. Learned neural head mode (``weights_path`` provided):
    Runs the lightweight ``DirectVisibilityHead`` PyTorch regression MLP over
-   masked-pooled frozen UOIS-Net-3D DSN features + geometric descriptors to predict
-   the scalar visibility ratio directly. Never runs on uninitialized random weights.
+   masked-pooled segmentation features (``SegmentationResult.feature_map``) + geometric
+   descriptors to predict the scalar visibility ratio directly. Never runs on uninitialized weights.
 """
 
 from __future__ import annotations
@@ -50,9 +50,9 @@ _NUM_GEOM_FEATURES = 6
 
 
 class DirectVisibilityHead(nn.Module):
-    """Lightweight neural visibility-ratio regression head attached to frozen DSN features.
+    """Lightweight neural visibility-ratio regression head attached to segmentation features.
 
-    Takes masked average + max pooled features from the frozen segmentation decoder
+    Takes masked average + max pooled features from a segmentation feature map
     (``2 * feature_dim``) concatenated with 6 geometric descriptors and predicts a
     single scalar visibility ratio in ``[0, 1]``.
     """
@@ -321,9 +321,9 @@ class DirectVisibilityPickOrder(PickOrderSelector):
         # Pass 3: compute visibility score (neural DirectVisibilityHead or geometric formula)
         scores: dict[int, float] = {}
         method = "geometric"
-        if self._head is not None and segmentation.dsn_features is not None:
+        if self._head is not None and segmentation.feature_map is not None:
             method = "neural"
-            feats_t = torch.from_numpy(segmentation.dsn_features).to(
+            feats_t = torch.from_numpy(segmentation.feature_map).to(
                 device=self.device, dtype=torch.float32
             )  # (C, Hf, Wf)
             _, hf, wf = feats_t.shape
@@ -363,9 +363,9 @@ class DirectVisibilityPickOrder(PickOrderSelector):
             for inst_id, pred in zip(ordered_ids, preds):
                 scores[inst_id] = float(np.clip(pred, 0.0, 1.0))
         else:
-            if self._head is not None and segmentation.dsn_features is None:
+            if self._head is not None and segmentation.feature_map is None:
                 logger.warning(
-                    "Neural DirectVisibilityHead loaded but SegmentationResult.dsn_features is "
+                    "Neural DirectVisibilityHead loaded but SegmentationResult.feature_map is "
                     "None; falling back to geometric visibility."
                 )
             w_sum = (

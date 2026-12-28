@@ -20,7 +20,6 @@ from bin_picking.stages.suction_grasp import (
     CentroidNormalSuctionSynthesizer,
     SuctionGraspSynthesizer,
 )
-from bin_picking.stages.uois_net_3d import UOISNet3DSegmenter
 from bin_picking.types import DepthRepairResult, Phase1Output, RGBDFrame, Roadmap1Output
 
 logger = logging.getLogger(__name__)
@@ -33,7 +32,7 @@ class Roadmap1Pipeline:
 
     Stages:
         Phase 1  : RealSense Stop-and-Shoot Capture -> PromptDA Depth Repair -> Quality Gate
-        Phase 2A : UOIS-Net-3D Class-Agnostic RGB-D Instance Segmentation
+        Phase 2A : RGB-D Carton Instance Segmentation (RF-DETR / DualStream / HyperSeg)
         Phase 2B : Direct Visibility Head Top-Layer Pick-Order Selection
         Phase 3  : Centroid + Surface Normal 6-DoF Suction Grasp Synthesis
 
@@ -63,7 +62,7 @@ class Roadmap1Pipeline:
         self.depth_repair = depth_repair or PromptDADepthRepair(self.config.depth_repair)
 
         # Phase 2 & 3 stages (instantiated lazily on run_once() so Phase-1-only runs
-        # never trigger UOIS-Net-3D checkpoint download/loading)
+        # never trigger segmentation checkpoint loading)
         self.segmenter = segmenter
         self.pick_order = pick_order
         self.grasp_synthesizer = grasp_synthesizer
@@ -83,15 +82,13 @@ class Roadmap1Pipeline:
                 from bin_picking.pipeline2.segmenter import DualStreamRGBDSegmenter
 
                 self.segmenter = DualStreamRGBDSegmenter(self.config.segmentation)
-            elif backend == "uois":
-                need_features = bool(getattr(self.pick_order, "uses_neural_head", False))
-                self.segmenter = UOISNet3DSegmenter(
-                    self.config.segmentation,
-                    export_dsn_features=need_features,
-                )
+            elif backend == "hyperseg_rgbd":
+                from bin_picking.pipeline3.segmenter import HyperSegRGBDSegmenter
+
+                self.segmenter = HyperSegRGBDSegmenter(self.config.segmentation)
             else:
                 raise ValueError(
-                    f"Unknown segmentation backend {backend!r}; expected 'rfdetr_rgbd', 'dualstream_rgbd', or 'uois'."
+                    f"Unknown segmentation backend {backend!r}; expected 'rfdetr_rgbd', 'dualstream_rgbd', or 'hyperseg_rgbd'."
                 )
         if self.grasp_synthesizer is None:
             self.grasp_synthesizer = CentroidNormalSuctionSynthesizer(self.config.suction_grasp)

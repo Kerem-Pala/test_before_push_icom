@@ -1,7 +1,7 @@
-"""Shared CLI helpers for ``pipeline1_rfdetr.py``, ``pipeline2_dualstream.py``, and ``compare_pipelines.py``.
+"""Shared CLI helpers for ``pipeline1_rfdetr.py``, ``pipeline2_dualstream.py``, and ``pipeline3_hyperseg.py``.
 
 Eliminates duplicated camera setup, empty-pallet background calibration, SAM 2 site capture/labeling,
-and Roadmap 1 summary printing across both encapsulated single-file pipeline entry points.
+and Roadmap 1 summary printing across all three encapsulated single-file pipeline entry points.
 """
 
 from __future__ import annotations
@@ -10,7 +10,6 @@ import argparse
 import datetime
 import json
 import logging
-import math
 from pathlib import Path
 from typing import Optional
 
@@ -78,7 +77,7 @@ def add_common_calibrate_bg_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
 
 
-def add_common_onboard_args(parser: argparse.ArgumentParser) -> None:
+def add_common_onboard_args(parser: argparse.ArgumentParser, default_lr: float = 5e-5) -> None:
     """Attach flags for 5-minute SAM 2 site capture/labeling + replay-buffered fine-tune."""
     parser.add_argument("--site-dir", default="data/site_onboard", help="Output COCO RGB-D site dataset dir.")
     parser.add_argument("--from-captures", default=None, help="Load existing saved capture folder(s) instead of live D435.")
@@ -92,7 +91,7 @@ def add_common_onboard_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=1)
-    parser.add_argument("--lr", type=float, default=5e-5)
+    parser.add_argument("--lr", type=float, default=default_lr)
     parser.add_argument("--out-ckpt", default="checkpoints/site_adapted", help="Adapted checkpoint directory.")
     parser.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
 

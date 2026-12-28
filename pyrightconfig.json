@@ -4,10 +4,10 @@
     "bin_picking",
     "pipeline1_rfdetr.py",
     "pipeline2_dualstream.py",
+    "pipeline3_hyperseg.py",
     "compare_pipelines.py",
     "generate_synthetic_boxes.py",
-    "run_phase1.py",
-    "run_roadmap1.py"
+    "run_phase1.py"
   ],
   "exclude": [
     "data",
