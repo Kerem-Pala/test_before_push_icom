@@ -31,9 +31,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--height", type=int, default=480, help="Image height (D435 BKM default: 480).")
     parser.add_argument("--fx", type=float, default=605.0, help="Focal length fx (D435 480p ~605).")
     parser.add_argument("--fy", type=float, default=605.0, help="Focal length fy (D435 480p ~605).")
-    parser.add_argument("--min-height-m", type=float, default=0.50, help="Min camera height above stack (m).")
-    parser.add_argument("--max-height-m", type=float, default=1.50, help="Max camera height above stack (m).")
-    parser.add_argument("--max-tilt-deg", type=float, default=24.0, help="Max camera tilt angle (deg).")
+    parser.add_argument("--min-height-m", type=float, default=0.38, help="Min camera height above stack (m).")
+    parser.add_argument("--max-height-m", type=float, default=1.45, help="Max camera height above stack (m).")
+    parser.add_argument("--max-tilt-deg", type=float, default=18.0, help="Max camera tilt angle (deg).")
     parser.add_argument("--min-layers", type=int, default=1, help="Min carton stack layers.")
     parser.add_argument("--max-layers", type=int, default=4, help="Max carton stack layers.")
     parser.add_argument(

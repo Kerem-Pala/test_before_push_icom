@@ -157,6 +157,7 @@ class SegmentationConfig:
     min_box_area_m2: float = 0.004  # Reject tiny fragments (< 40 cm^2)
     max_box_area_m2: float = 0.65  # Reject pallet-sized / floor-sized regions (> 0.65 m^2)
     max_mask_depth_iqr_m: float = 0.35  # Reject slatted pallets / hollow clutter with wide depth spread
+    min_local_elevation_m: float = 0.015  # Reject flat table/floor/paper masks not raised >= 1.5 cm above surroundings
     background_depth_path: Optional[str] = None  # Optional 16-bit mm PNG of empty pallet/conveyor
     bg_height_margin_m: float = 0.025  # Mask must rise >= 2.5 cm above recorded empty-pallet depth
     roi_polygon_norm: Optional[list[tuple[float, float]]] = None  # Optional normalized 2D pallet ROI

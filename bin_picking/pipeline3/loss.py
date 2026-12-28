@@ -131,6 +131,7 @@ class HyperSegLoss(nn.Module):
                 gt_boxes,
                 gt_labels,
                 topk=self.tal_topk,
+                gt_masks=gt_masks,
             )
             target_scores_all[b] = t_scores
             total_pos_weight = total_pos_weight + t_scores.sum()

@@ -168,61 +168,85 @@ def save_coco_dataset(
 # ---------------------------------------------------------------------------
 
 
+_U8_RAMP_F32 = np.arange(256, dtype=np.float32)
+_U8_IDENTITY = np.arange(256, dtype=np.uint8)
+
+
 def _apply_photometric_jitter(rgb: NDArray[np.uint8], rng: np.random.Generator) -> NDArray[np.uint8]:
     """Aggressive factory lighting, gamma, color-temp, shadow, glare & blur randomization."""
-    img = rgb.astype(np.float32)
-
-    # 1. Nonlinear gamma jitter (simulates underexposed dim warehouses & overexposed LED bays)
+    # 1-3. Fuse gamma + brightness/contrast + per-channel white-balance into a single SIMD uint8 LUT
+    curve = _U8_RAMP_F32
     if rng.random() < 0.70:
         gamma = float(rng.uniform(0.55, 1.85))
-        img = 255.0 * np.power(np.clip(img / 255.0, 0.0, 1.0), gamma)
+        curve = 255.0 * np.power(curve * (1.0 / 255.0), gamma)
 
-    # 2. Brightness & contrast jitter
     alpha = float(rng.uniform(0.58, 1.45))
     beta = float(rng.uniform(-32.0, 32.0))
-    img = np.clip(img * alpha + beta, 0.0, 255.0)
+    curve = np.clip(curve * alpha + beta, 0.0, 255.0)
 
-    # 3. Per-channel color temperature / white-balance jitter (sodium vs cool LED warehouse lights)
-    gains = rng.uniform(0.84, 1.16, size=(1, 1, 3)).astype(np.float32)
-    img = np.clip(img * gains, 0.0, 255.0)
+    gains = rng.uniform(0.84, 1.16, size=(3,)).astype(np.float32)
+    lut = np.clip(np.rint(curve[:, None] * gains[None, :]), 0.0, 255.0).astype(np.uint8)
+    img_u8 = cv2.LUT(rgb, lut.reshape(1, 256, 3))
 
-    # 4. HSV saturation & mild hue shift (handles brown/white/yellow/grey/printed cartons)
+    # 4. HSV saturation & mild hue shift via uint8 LUT (avoids float32 full-image round-trip)
     if rng.random() < 0.75:
-        hsv = cv2.cvtColor(img.astype(np.uint8), cv2.COLOR_RGB2HSV).astype(np.float32)
-        hsv[..., 0] = (hsv[..., 0] + float(rng.uniform(-14.0, 14.0))) % 180.0
-        hsv[..., 1] = np.clip(hsv[..., 1] * float(rng.uniform(0.50, 1.45)), 0.0, 255.0)
-        img = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2RGB).astype(np.float32)
+        hsv = cv2.cvtColor(img_u8, cv2.COLOR_RGB2HSV)
+        dh = int(round(float(rng.uniform(-14.0, 14.0))))
+        s_scale = float(rng.uniform(0.50, 1.45))
+        h_lut = ((np.arange(256, dtype=np.int32) + dh) % 180).astype(np.uint8)
+        s_lut = np.clip(np.rint(_U8_RAMP_F32 * s_scale), 0.0, 255.0).astype(np.uint8)
+        hsv_lut = np.stack([h_lut, s_lut, _U8_IDENTITY], axis=-1).reshape(1, 256, 3)
+        img_u8 = cv2.cvtColor(cv2.LUT(hsv, hsv_lut), cv2.COLOR_HSV2RGB)
 
-    # 5. Random harsh directional shadow (simulates conveyor / robot-arm / overhead rack cast shadow)
-    if rng.random() < 0.55:
-        h, w = img.shape[:2]
-        x1, y1 = int(rng.integers(0, w)), int(rng.integers(0, h))
+    do_shadow = rng.random() < 0.55
+    do_glare = rng.random() < 0.30
+    do_blur = rng.random() < 0.25
+    do_noise = rng.random() < 0.40
+
+    if not (do_shadow or do_glare or do_noise):
+        if do_blur:
+            k = int(rng.choice([3, 5]))
+            img_u8 = cv2.GaussianBlur(img_u8, (k, k), 0)
+        return img_u8
+
+    img = img_u8.astype(np.float32)
+    h, w = img.shape[:2]
+
+    # 5. Random harsh directional shadow (1D broadcast at half-res + linear upsample, <0.001 diff)
+    if do_shadow:
+        x1, y1 = float(rng.integers(0, w)), float(rng.integers(0, h))
         angle = float(rng.uniform(0.0, 2.0 * math.pi))
-        yy, xx = np.indices((h, w), dtype=np.float32)
-        signed = (xx - x1) * math.cos(angle) + (yy - y1) * math.sin(angle)
         softness = float(rng.uniform(4.0, 40.0))
-        shadow_alpha = 1.0 / (1.0 + np.exp(np.clip(-signed / softness, -40.0, 40.0)))
         darkness = float(rng.uniform(0.35, 0.82))
-        factor = darkness + (1.0 - darkness) * shadow_alpha
-        img = img * factor[..., None]
+        sh, sw = max(32, h // 2), max(32, w // 2)
+        sx_scale = float(w) / float(sw)
+        sy_scale = float(h) / float(sh)
+        inv_soft = np.float32(-1.0 / softness)
+        dx = ((np.arange(sw, dtype=np.float32) + 0.5) * sx_scale - np.float32(x1)) * np.float32(math.cos(angle))
+        dy = ((np.arange(sh, dtype=np.float32) + 0.5) * sy_scale - np.float32(y1)) * np.float32(math.sin(angle))
+        signed = np.clip((dy[:, None] + dx[None, :]) * inv_soft, -40.0, 40.0)
+        shadow_s = np.float32(darkness) + np.float32(1.0 - darkness) / (np.float32(1.0) + np.exp(signed))
+        factor = cv2.resize(shadow_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        img *= factor[..., None]
 
-    # 6. Random localized overhead LED glare / glossy reflection hotspot
-    if rng.random() < 0.30:
-        h, w = img.shape[:2]
+    # 6. Random localized overhead LED glare (exact separable 1D Gaussian outer product)
+    if do_glare:
         gx = float(rng.uniform(0.0, w))
         gy = float(rng.uniform(0.0, h))
         sigma = float(rng.uniform(0.05, 0.18)) * max(h, w)
-        yy, xx = np.indices((h, w), dtype=np.float32)
-        glare = np.exp(-((xx - gx) ** 2 + (yy - gy) ** 2) / max(2.0 * sigma * sigma, 1.0))
-        img = img + (glare * float(rng.uniform(45.0, 130.0)))[..., None]
+        inv_2s2 = np.float32(-1.0 / max(2.0 * sigma * sigma, 1.0))
+        amp = np.float32(rng.uniform(45.0, 130.0))
+        gx_1d = np.exp(((np.arange(w, dtype=np.float32) - np.float32(gx)) ** 2) * inv_2s2)
+        gy_1d = np.exp(((np.arange(h, dtype=np.float32) - np.float32(gy)) ** 2) * inv_2s2) * amp
+        img += (gy_1d[:, None] * gx_1d[None, :])[..., None]
 
-    # 7. Mild sensor blur or Gaussian ISO noise
-    if rng.random() < 0.25:
+    # 7. Mild sensor blur or Gaussian ISO noise (direct float32 RNG avoids float64 allocation)
+    if do_blur:
         k = int(rng.choice([3, 5]))
         img = cv2.GaussianBlur(img, (k, k), 0)
-    if rng.random() < 0.40:
-        sigma = float(rng.uniform(2.0, 11.0))
-        img = img + rng.normal(0.0, sigma, size=img.shape).astype(np.float32)
+    if do_noise:
+        sigma = np.float32(rng.uniform(2.0, 11.0))
+        img += rng.standard_normal(size=img.shape, dtype=np.float32) * sigma
 
     return np.clip(img, 0.0, 255.0).astype(np.uint8)
 
@@ -251,11 +275,11 @@ def _apply_depth_jitter(depth_m: NDArray[np.float32], rng: np.random.Generator) 
         np.divide(num, den, out=sm, where=den > 1e-4)
         d[valid] = sm[valid]
 
-    # Simulated RealSense active-IR stereo Z^2 noise
+    # Simulated RealSense active-IR stereo Z^2 noise (direct float32 RNG)
     if rng.random() < 0.75:
-        noise_scale = float(rng.uniform(0.0005, 0.0032))
-        noise = rng.normal(0.0, 1.0, size=d.shape).astype(np.float32) * (noise_scale * d * d)
-        d[valid] = np.maximum(0.05, d[valid] + noise[valid])
+        noise_scale = np.float32(rng.uniform(0.0005, 0.0032))
+        noise = rng.standard_normal(size=d.shape, dtype=np.float32) * (noise_scale * d * d)
+        d[valid] = np.maximum(np.float32(0.05), d[valid] + noise[valid])
 
     # Random small void patches (simulates glossy packing tape & stereo occlusion dropouts)
     if rng.random() < 0.35:
@@ -594,6 +618,12 @@ class MixedReplayDataset(Dataset):
         if rng.random() < self.site_ratio:
             return self.site_dataset[int(rng.integers(0, len(self.site_dataset)))]
         return self.replay_dataset[int(rng.integers(0, len(self.replay_dataset)))]
+
+
+def dataloader_worker_init(worker_id: int) -> None:
+    """Prevent OpenCV / PyTorch CPU thread oversubscription inside DataLoader workers."""
+    cv2.setNumThreads(0)
+    torch.set_num_threads(1)
 
 
 def collate_rfdetr_batch(

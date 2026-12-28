@@ -70,8 +70,24 @@ def _normalized_gaussian_depth(
     valid_f: NDArray[np.float32],
     sigma: float,
 ) -> tuple[NDArray[np.float32], NDArray[np.float32]]:
-    num = cv2.GaussianBlur(z_clean, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
-    den = cv2.GaussianBlur(valid_f, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
+    h, w = z_clean.shape[:2]
+    # Only downsample wide background blurs (sigma >= 16, e.g. sigma=77 -> 615x615 kernel).
+    # Keep fine crevice blurs (sigma ~8) at full resolution so 2-6mm flush carton seams stay exact.
+    scale = 4 if (sigma >= 16.0 and min(h, w) >= 128) else 1
+    if scale > 1:
+        sw = max(16, w // scale)
+        sh = max(16, h // scale)
+        sx = sigma * (sw / float(w))
+        sy = sigma * (sh / float(h))
+        z_s = cv2.resize(z_clean, (sw, sh), interpolation=cv2.INTER_AREA)
+        v_s = cv2.resize(valid_f, (sw, sh), interpolation=cv2.INTER_AREA)
+        num_s = cv2.GaussianBlur(z_s, (0, 0), sigmaX=sx, sigmaY=sy, borderType=cv2.BORDER_REPLICATE)
+        den_s = cv2.GaussianBlur(v_s, (0, 0), sigmaX=sx, sigmaY=sy, borderType=cv2.BORDER_REPLICATE)
+        num = cv2.resize(num_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        den = cv2.resize(den_s, (w, h), interpolation=cv2.INTER_LINEAR)
+    else:
+        num = cv2.GaussianBlur(z_clean, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
+        den = cv2.GaussianBlur(valid_f, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
     out = np.zeros_like(z_clean)
     np.divide(num, den, out=out, where=den > 1e-5)
     return out, den
@@ -102,8 +118,12 @@ def compute_local_relative_depth(
 
     valid_f = valid.astype(np.float32)
     z_clean = np.where(valid, depth_m, 0.0).astype(np.float32)
-    # 88th percentile tracks the floor/pallet/lower-layer even when boxes cover 80% of the frame
-    z_scene_bg = np.float32(np.percentile(depth_m[valid], 88))
+    # 88th percentile tracks the floor/pallet/lower-layer even when boxes cover 80% of the frame;
+    # 10th percentile tracks the topmost carton layer so dynamic range adapts to tall conveyors/stacks
+    # while staying 100% invariant to any global camera height shift (+dZ cancels in all differences!).
+    sub_v = valid[::2, ::2]
+    d_sub = depth_m[::2, ::2][sub_v] if np.any(sub_v) else depth_m[valid]
+    z_fg_p10, z_scene_bg = (np.float32(v) for v in np.percentile(d_sub, [10.0, 88.0]))
 
     sigma_wide = max(12.0, float(min(h, w)) * blur_sigma_frac)
     z_local, den_wide = _normalized_gaussian_depth(z_clean, valid_f, sigma_wide)
@@ -111,12 +131,22 @@ def compute_local_relative_depth(
     sigma_fine = max(2.5, float(min(h, w)) * 0.022)
     z_fine, den_fine = _normalized_gaussian_depth(z_clean, valid_f, sigma_fine)
 
-    z_ref = np.float32(0.50) * z_local + np.float32(0.50) * z_scene_bg
-    coarse_rel = np.clip((z_ref - z_clean) / max(clip_m, 1e-4), -1.0, 1.0)
+    # Smooth non-saturating multi-scale tanh keeps small 2-15cm steps crisp WITHOUT clipping
+    # multi-layer stacks (+20..100cm above floor) to the same +1.0 value, so an upper carton
+    # and a larger lower carton beneath it always retain distinct, strictly monotonic heights.
+    scene_span = max(0.0, float(z_scene_bg - z_fg_p10))
+    scale_global = np.float32(max(clip_m * 2.2, 0.35, scene_span * 0.70))
+    scale_local = np.float32(max(clip_m * 0.67, 0.10))
+    global_rel = np.tanh((z_scene_bg - z_clean) / scale_global)
+    local_rel = np.tanh((z_local - z_clean) / scale_local)
     fine_seam = np.clip((z_fine - z_clean) / np.float32(0.025), -1.0, 1.0)
 
     good = valid & (den_wide > 1e-5) & (den_fine > 1e-5)
-    rel = np.where(good, np.clip(0.85 * coarse_rel + 0.15 * fine_seam, -1.0, 1.0), 0.0)
+    rel = np.where(
+        good,
+        np.clip(0.45 * global_rel + 0.40 * local_rel + 0.15 * fine_seam, -1.0, 1.0),
+        0.0,
+    )
     return rel.astype(np.float32)
 
 
@@ -147,10 +177,11 @@ def compute_surface_normals_map(
         fx = fy = float(max(h, w))
         cx, cy = w * 0.5, h * 0.5
 
-    v, u = np.indices((h, w), dtype=np.float32)
     z = np.where(valid, depth_m, 0.0).astype(np.float32)
-    x = (u - np.float32(cx)) * z / np.float32(max(fx, 1e-3))
-    y = (v - np.float32(cy)) * z / np.float32(max(fy, 1e-3))
+    u_vec = (np.arange(w, dtype=np.float32) - np.float32(cx)) / np.float32(max(fx, 1e-3))
+    v_vec = (np.arange(h, dtype=np.float32) - np.float32(cy)) / np.float32(max(fy, 1e-3))
+    x = z * u_vec[None, :]
+    y = z * v_vec[:, None]
 
     dx_u = cv2.Sobel(x, cv2.CV_32F, 1, 0, ksize=3)
     dy_u = cv2.Sobel(y, cv2.CV_32F, 1, 0, ksize=3)
@@ -424,6 +455,184 @@ def split_masks_by_3d_seams(
     return remap_instance_mask(out, min_id=1)
 
 
+def _align_background_depth_to_frame(
+    depth_m: NDArray[np.float32],
+    valid: NDArray[np.bool_],
+    bg_resized: NDArray[np.float32],
+    bg_valid: NDArray[np.bool_],
+    instance_mask: NDArray[np.int32],
+    inlier_tol_m: float = 0.035,
+) -> tuple[Optional[NDArray[np.float32]], float]:
+    """Auto-align a recorded empty-background depth map to the live camera height.
+
+    If the camera height changes by ``dZ`` relative to when ``calibrate-bg`` was recorded,
+    raw subtraction ``bg - depth`` breaks (wiping out real boxes when higher, or passing
+    empty floor when lower). This estimates ``dZ`` robustly via mode consensus over
+    unmasked background pixels and safely disables subtraction if the camera pose/tilt
+    changed so much that the recorded 2D depth map no longer matches.
+    """
+    mut_all = valid & bg_valid
+    n_mut_all = int(np.count_nonzero(mut_all))
+    if n_mut_all < 100:
+        return None, 0.0
+
+    bg_cand = (instance_mask == 0) & mut_all
+    n_bg = int(np.count_nonzero(bg_cand))
+    bg_frac = n_bg / float(n_mut_all)
+
+    # Guard against narrow <15% unmasked slivers between wall-to-wall boxes that sit at box-top
+    # depth rather than true floor depth: only trust a <15% unmasked sliver if it is strictly
+    # deeper than the masked boxes.
+    trust_bg_cand = bg_frac >= 0.15 and n_bg >= 500
+    if not trust_bg_cand and bg_frac >= 0.05 and n_bg >= 300:
+        fg_cand = (instance_mask > 0) & mut_all
+        if int(np.count_nonzero(fg_cand)) >= 100:
+            bg_z_p75 = float(np.percentile(depth_m[bg_cand], 75.0))
+            fg_z_med = float(np.median(depth_m[fg_cand]))
+            if (bg_z_p75 - fg_z_med) >= 0.03:
+                trust_bg_cand = True
+
+    if trust_bg_cand:
+        diff_bg = depth_m[bg_cand] - bg_resized[bg_cand]
+        # Subsample up to 4,000 points for sub-millisecond robust consensus
+        if diff_bg.size > 4000:
+            diff_bg = diff_bg[:: max(1, diff_bg.size // 4000)]
+
+        # Evaluate candidate quantiles and pick the shift with maximum inlier consensus
+        # (ignores both missed boxes at diff < dZ and pallet-edge parallax at diff > dZ).
+        candidates = np.percentile(diff_bg, [40.0, 55.0, 70.0, 80.0, 90.0])
+        best_dz = 0.0
+        best_inliers = -1
+        best_mask = None
+        for cand in candidates:
+            inl = np.abs(diff_bg - cand) <= inlier_tol_m
+            cnt = int(np.count_nonzero(inl))
+            if cnt > best_inliers:
+                best_inliers = cnt
+                best_dz = float(cand)
+                best_mask = inl
+
+        inlier_ratio = best_inliers / float(diff_bg.size)
+        if best_mask is not None and best_inliers > 0:
+            best_dz = float(np.median(diff_bg[best_mask]))
+
+        if inlier_ratio >= 0.45:
+            if abs(best_dz) >= 0.02:
+                logger.info(
+                    "Auto-aligned bg-depth to live camera height shift dZ=%+.3fm (inliers=%.0f%%).",
+                    best_dz,
+                    inlier_ratio * 100.0,
+                )
+            return bg_resized + np.float32(best_dz), best_dz
+
+        # Background geometry doesn't match (camera tilted or moved laterally)
+        if abs(best_dz) > 0.04 or inlier_ratio < 0.30:
+            logger.warning(
+                "bg-depth pose/geometry mismatch (dZ=%+.3fm, inliers=%.0f%%); "
+                "bypassing bg-depth subtraction so real boxes are not rejected.",
+                best_dz,
+                inlier_ratio * 100.0,
+            )
+            return None, 0.0
+        return bg_resized, 0.0
+
+    # Wall-to-wall coverage (<5% unmasked background): cannot measure height shift directly.
+    # If live depth is deeper than recorded bg, the camera definitely moved higher -> bypass safely.
+    diff_all = depth_m[mut_all] - bg_resized[mut_all]
+    if diff_all.size > 4000:
+        diff_all = diff_all[:: max(1, diff_all.size // 4000)]
+    med_all = float(np.median(diff_all))
+    if med_all > 0.04:
+        logger.warning(
+            "Wall-to-wall boxes with camera higher than recorded bg-depth (median diff=%+.3fm); "
+            "bypassing bg-depth subtraction for this frame.",
+            med_all,
+        )
+        return None, 0.0
+    return bg_resized, 0.0
+
+
+def _reject_flat_background_masks(
+    instance_mask: NDArray[np.int32],
+    depth_m: NDArray[np.float32],
+    valid: NDArray[np.bool_],
+    fx: float,
+    fy: float,
+    cx: float,
+    cy: float,
+    min_local_elevation_m: float = 0.015,
+    min_ring_px: int = 150,
+) -> tuple[NDArray[np.int32], list[str]]:
+    """Height- and tilt-invariant 3D guardrail rejecting flat tables, floors & taped sheets.
+
+    Fits each mask's own 3D plane ``z = a*x + b*y + c`` and measures whether the surrounding
+    unmasked surface drops behind (deeper than) that plane. Real cartons rise >= 2-40 cm
+    above their supporting table/conveyor/pallet; flat tables, floors, and taped paper lie
+    coplanar with their surroundings (~0 mm step) regardless of camera height or tilt.
+    Runs up to 3 passes so adjacent coplanar false-positive halves of the same table are both
+    cleared, while skipping masks completely surrounded by other detected boxes (< min_ring_px).
+    """
+    h, w = instance_mask.shape
+    # Interior margin avoids RealSense stereo left/right dead-zone border artifacts
+    mx = max(12, int(round(0.055 * w)))
+    my = max(10, int(round(0.035 * h)))
+    interior = np.zeros((h, w), dtype=bool)
+    if (h - 2 * my) > 16 and (w - 2 * mx) > 16:
+        interior[my : h - my, mx : w - mx] = True
+    else:
+        interior[:, :] = True
+
+    k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    k_out = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (37, 37))
+
+    cur = instance_mask.copy()
+    planes: dict[int, tuple[NDArray[np.float32], NDArray[np.bool_]]] = {}
+    for iid in np.unique(cur):
+        if iid <= 0:
+            continue
+        m = cur == iid
+        ys, xs = np.nonzero(m & valid)
+        if ys.size < 30:
+            continue
+        stride = max(1, ys.size // 1500)
+        z = depth_m[ys[::stride], xs[::stride]]
+        x = (xs[::stride].astype(np.float32) - np.float32(cx)) * z / np.float32(fx)
+        y = (ys[::stride].astype(np.float32) - np.float32(cy)) * z / np.float32(fy)
+        a_mat = np.column_stack([x, y, np.ones_like(z)])
+        coef, *_ = np.linalg.lstsq(a_mat, z, rcond=None)
+        m_u8 = m.astype(np.uint8)
+        ring = (cv2.dilate(m_u8, k_out) > 0) & (cv2.dilate(m_u8, k_in) == 0)
+        planes[int(iid)] = (coef.astype(np.float32), ring)
+
+    rejections: list[str] = []
+    for _ in range(3):
+        removed_any = False
+        for iid in list(planes.keys()):
+            coef, ring = planes[iid]
+            ring_bg = ring & (cur == 0) & valid & interior
+            n_bg = int(np.count_nonzero(ring_bg))
+            if n_bg < min_ring_px:
+                continue
+            ry, rx = np.nonzero(ring_bg)
+            rz = depth_m[ry, rx]
+            rx3 = (rx.astype(np.float32) - np.float32(cx)) * rz / np.float32(fx)
+            ry3 = (ry.astype(np.float32) - np.float32(cy)) * rz / np.float32(fy)
+            pred_z = coef[0] * rx3 + coef[1] * ry3 + coef[2]
+            res = rz - pred_z  # > 0 means surrounding unmasked surface lies deeper than mask plane
+            p85 = float(np.percentile(res, 85.0))
+            if p85 < min_local_elevation_m:
+                cur[cur == iid] = 0
+                del planes[iid]
+                rejections.append(
+                    f"id={iid}: flat on background surface (local 3D elevation {p85:+.3f}m < {min_local_elevation_m:.3f}m)"
+                )
+                removed_any = True
+        if not removed_any:
+            break
+
+    return cur, rejections
+
+
 def filter_masks_by_3d_physics(
     instance_mask: NDArray[np.int32],
     depth_m: Optional[NDArray[np.float32]],
@@ -437,6 +646,7 @@ def filter_masks_by_3d_physics(
     max_box_area_m2: float = 0.65,
     max_mask_depth_iqr_m: float = 0.35,
     min_valid_depth_ratio: float = 0.35,
+    min_local_elevation_m: float = 0.015,
     background_depth_m: Optional[NDArray[np.float32]] = None,
     bg_height_margin_m: float = 0.025,
     min_above_bg_ratio: float = 0.45,
@@ -466,16 +676,22 @@ def filter_masks_by_3d_physics(
     h, w = instance_mask.shape
     valid = valid_depth_mask(depth_m, 0.05, 10.0)
 
-    # Prepare optional empty-cell / pallet background depth reference
+    # Prepare optional empty-cell / pallet background depth reference (height-shift invariant!)
     bg_resized: Optional[NDArray[np.float32]] = None
     bg_valid: Optional[NDArray[np.bool_]] = None
     if background_depth_m is not None:
-        bg_resized = (
+        bg_raw = (
             resize_depth_valid(background_depth_m, (w, h))
             if background_depth_m.shape != (h, w)
             else background_depth_m.astype(np.float32, copy=False)
         )
-        bg_valid = valid_depth_mask(bg_resized, 0.05, 10.0)
+        bg_valid_raw = valid_depth_mask(bg_raw, 0.05, 10.0)
+        bg_aligned, _ = _align_background_depth_to_frame(
+            depth_m, valid, bg_raw, bg_valid_raw, instance_mask
+        )
+        if bg_aligned is not None:
+            bg_resized = bg_aligned
+            bg_valid = bg_valid_raw
 
     # Prepare optional 2D ROI polygon mask
     roi_mask: Optional[NDArray[np.bool_]] = None
@@ -587,6 +803,27 @@ def filter_masks_by_3d_physics(
         out[m] = next_id
         next_id += 1
 
+    # 7. Height- & tilt-invariant local 3D elevation check (rejects flat tables/floors/paper
+    # even without --bg-depth and on brand-new unseen surfaces at any camera height!)
+    if min_local_elevation_m > 0.0 and next_id > 1:
+        out_elev, elev_rejs = _reject_flat_background_masks(
+            out,
+            depth_m,
+            valid,
+            fx=fx,
+            fy=fy,
+            cx=cx,
+            cy=cy,
+            min_local_elevation_m=min_local_elevation_m,
+        )
+        if elev_rejs:
+            rejections.extend(elev_rejs)
+            out, final_n = remap_instance_mask(out_elev, min_id=1)
+        else:
+            final_n = next_id - 1
+    else:
+        final_n = next_id - 1
+
     if rejections:
         logger.info("3D physical guardrails rejected %d non-carton mask(s): %s", len(rejections), "; ".join(rejections))
-    return out, next_id - 1, rejections
+    return out, final_n, rejections

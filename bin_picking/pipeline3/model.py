@@ -34,6 +34,7 @@ from torchvision import models as tvm
 from torchvision.ops import nms as tv_nms
 from torchvision.ops import roi_align as tv_roi_align
 
+from bin_picking.pipeline2.model import depth_aware_box_nms, roi_rim_anchor_depth
 from bin_picking.utils import load_torch_checkpoint, strip_module_prefix
 
 CHECKPOINT_FORMAT_P3 = "bin_picking_hyperseg_rgbd_v3"
@@ -644,8 +645,8 @@ class CascadeBoxMaskHead(nn.Module):
 
         pooled = tv_roi_align(feat_s4.to(dtype=roi_dt), exp_rois, output_size=(7, 7), spatial_scale=0.25, sampling_ratio=2, aligned=True)
         d_raw = pooled[:, -1:]  # raw local relative height (works even if bbox center is occluded!)
-        d_center = d_raw[:, :, 2:5, 2:5].mean(dim=(2, 3), keepdim=True)
-        d_rel = (d_raw - d_center).clamp(-1.5, 1.5)
+        d_anchor = roi_rim_anchor_depth(d_raw)
+        d_rel = (d_raw - d_anchor).clamp(-1.5, 1.5)
 
         h = self.box_conv(torch.cat([pooled, d_rel], dim=1).to(dtype=target_dtype))
         emb = self.box_fc(h.flatten(1))
@@ -682,8 +683,8 @@ class CascadeBoxMaskHead(nn.Module):
         p4_d = tv_roi_align(feat_s4.to(dtype=roi_dt), r_cast, output_size=(32, 32), spatial_scale=0.25, sampling_ratio=2, aligned=True)
         p2 = tv_roi_align(feat_s2.to(dtype=roi_dt), r_cast, output_size=(32, 32), spatial_scale=0.50, sampling_ratio=2, aligned=True)
         d_raw = p4_d[:, -1:]  # preserves true height even when bbox center sits on an upper occluder!
-        d_center = d_raw[:, :, 12:20, 12:20].mean(dim=(2, 3), keepdim=True)
-        rel_d = (d_raw - d_center).clamp(-1.5, 1.5)
+        d_anchor = roi_rim_anchor_depth(d_raw)
+        rel_d = (d_raw - d_anchor).clamp(-1.5, 1.5)
 
         yy = torch.linspace(-1.0, 1.0, 32, device=feat_s4.device, dtype=target_dtype).view(1, 1, 32, 1).expand(k, 1, 32, 32)
         xx = torch.linspace(-1.0, 1.0, 32, device=feat_s4.device, dtype=target_dtype).view(1, 1, 1, 32).expand(k, 1, 32, 32)
@@ -902,7 +903,14 @@ def decode_hyperseg_outputs(
             top_idx = torch.topk(sc, pre_nms_topk).indices
             sc, lb, bx = sc[top_idx], lb[top_idx], bx[top_idx]
 
-        nms_idx = tv_nms(bx, sc, box_nms_iou)[:max_dets]
+        nms_idx = depth_aware_box_nms(
+            bx,
+            sc,
+            box_nms_iou,
+            rel_depth_map=rel_depth_p4[b] if rel_depth_p4 is not None else None,
+            in_hw=(in_h, in_w),
+            max_dets=max_dets,
+        )
         sc, lb, bx = sc[nms_idx], lb[nms_idx], bx[nms_idx]
         b_col = torch.full((bx.shape[0], 1), float(b), device=device, dtype=torch.float32)
         all_rois.append(torch.cat([b_col, bx], dim=1))
@@ -967,8 +975,15 @@ def decode_hyperseg_outputs(
             continue
 
         rbx, exp_b, mlog, sc_cal, lb_s1 = rbx[keep2], exp_b[keep2], mlog[keep2], sc_cal[keep2], lb_s1[keep2]
-        # Second-pass NMS (0.62 preserves partially occluded lower cartons overlapping an upper box!)
-        nms2 = tv_nms(rbx, sc_cal, max(box_nms_iou, 0.62))
+        # Second-pass Depth-Aware 3D Box-NMS: preserves nested bottom boxes under smaller top boxes!
+        nms2 = depth_aware_box_nms(
+            rbx,
+            sc_cal,
+            max(box_nms_iou, 0.62),
+            rel_depth_map=rel_depth_p4[b] if rel_depth_p4 is not None else None,
+            in_hw=(in_h, in_w),
+            max_dets=max_dets,
+        )
         rbx, exp_b, mlog, sc_cal, lb_s1 = rbx[nms2], exp_b[nms2], mlog[nms2], sc_cal[nms2], lb_s1[nms2]
 
         masks_out = _paste_roi_masks_fast(mlog, exp_b, (in_h, in_w), (out_h, out_w), return_probs=return_probs)

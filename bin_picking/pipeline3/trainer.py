@@ -31,6 +31,7 @@ from bin_picking.data.coco_rgbd import (
     MixedReplayDataset,
     RGBDCocoDataset,
     collate_rfdetr_batch,
+    dataloader_worker_init,
     evaluate_instance_segmentation,
 )
 from bin_picking.pipeline2.trainer import (
@@ -45,7 +46,7 @@ from bin_picking.pipeline3.model import (
     decode_hyperseg_outputs,
     save_hyperseg_checkpoint,
 )
-from bin_picking.utils import preferred_amp_dtype, resolve_torch_device
+from bin_picking.utils import make_progress_bar, preferred_amp_dtype, resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
@@ -86,7 +87,7 @@ class HyperSegTrainConfig:
     eval_every: int = 1
     score_threshold_eval: float = 0.05
     box_nms_iou_eval: float = 0.55
-    num_workers: int = 0
+    num_workers: int = 4
     device: str = "auto"
     seed: int = 42
 
@@ -137,7 +138,8 @@ def evaluate_hyperseg_on_loader(
         else contextlib.nullcontext()
     )
 
-    for images, targets in val_loader:
+    val_pbar = make_progress_bar(val_loader, desc="  [P3] Val", unit="batch", leave=False)
+    for images, targets in val_pbar:
         images = images.to(device, non_blocking=True)
         ih, iw = int(images.shape[-2]), int(images.shape[-1])
         with amp_ctx:
@@ -166,6 +168,7 @@ def evaluate_hyperseg_on_loader(
                 }
             )
 
+    val_pbar.close()
     if was_training:
         model.train()
 
@@ -267,23 +270,35 @@ def train_hyperseg_rgbd(cfg: HyperSegTrainConfig) -> dict[str, Any]:
         logger.warning("No 'val' split found under '%s'; skipping validation mAP.", val_dir)
 
     pin = device.startswith("cuda")
+    train_workers = max(0, int(cfg.num_workers)) if len(train_ds) >= 64 else 0
+    val_workers = (
+        max(0, min(int(cfg.num_workers), 4))
+        if (val_ds is not None and len(val_ds) >= 64)
+        else 0
+    )
     train_loader = DataLoader(
         train_ds,
         batch_size=min(cfg.batch_size, max(1, len(train_ds))),
         shuffle=True,
-        num_workers=cfg.num_workers,
+        num_workers=train_workers,
         pin_memory=pin,
         collate_fn=collate_rfdetr_batch,
         drop_last=False,
+        persistent_workers=(train_workers > 0),
+        prefetch_factor=(2 if train_workers > 0 else None),
+        worker_init_fn=(dataloader_worker_init if train_workers > 0 else None),
     )
     val_loader = (
         DataLoader(
             val_ds,
             batch_size=min(cfg.batch_size, max(1, len(val_ds))),
             shuffle=False,
-            num_workers=cfg.num_workers,
+            num_workers=val_workers,
             pin_memory=pin,
             collate_fn=collate_rfdetr_batch,
+            persistent_workers=(val_workers > 0),
+            prefetch_factor=(2 if val_workers > 0 else None),
+            worker_init_fn=(dataloader_worker_init if val_workers > 0 else None),
         )
         if val_ds is not None and len(val_ds) > 0
         else None
@@ -353,8 +368,14 @@ def train_hyperseg_rgbd(cfg: HyperSegTrainConfig) -> dict[str, Any]:
         running_parts = {"cls": 0.0, "box": 0.0, "mask": 0.0, "aux": 0.0}
         n_batches = 0
         accum = max(1, cfg.grad_accum_steps)
+        pbar = make_progress_bar(
+            train_loader,
+            desc=f"[P3] Epoch {epoch:02d}/{cfg.epochs:02d}",
+            unit="batch",
+            leave=False,
+        )
 
-        for b_idx, (images, targets) in enumerate(train_loader):
+        for b_idx, (images, targets) in enumerate(pbar):
             images = images.to(device, non_blocking=pin)
             targets_dev = [{k: v.to(device, non_blocking=pin) for k, v in t.items()} for t in targets]
 
@@ -411,6 +432,14 @@ def train_hyperseg_rgbd(cfg: HyperSegTrainConfig) -> dict[str, Any]:
                 if ema_model is not None:
                     eff_decay = min(cfg.ema_decay, (1.0 + global_step) / (10.0 + global_step))
                     _update_ema(ema_model, model, eff_decay)
+
+            pbar.set_postfix(
+                loss=f"{running_loss / max(1, n_batches):.3f}",
+                lr=f"{max(g['lr'] for g in optimizer.param_groups):.1e}",
+                refresh=False,
+            )
+
+        pbar.close()
 
         avg_loss = running_loss / max(1, n_batches)
         ep_sec = time.perf_counter() - t_ep

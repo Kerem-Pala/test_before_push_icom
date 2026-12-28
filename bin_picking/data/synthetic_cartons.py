@@ -51,13 +51,13 @@ class SyntheticCartonConfig:
     height: int = 480
     fx: float = 605.0
     fy: float = 605.0
-    min_cam_height_m: float = 0.50
-    max_cam_height_m: float = 1.50
-    max_cam_tilt_deg: float = 24.0
+    min_cam_height_m: float = 0.38
+    max_cam_height_m: float = 1.45
+    max_cam_tilt_deg: float = 18.0
     min_layers: int = 1
     max_layers: int = 4
     min_visible_pixels: int = 420
-    min_visible_ratio: float = 0.14
+    min_visible_ratio: float = 0.10
     empty_scene_prob: float = 0.08  # Hard-negative scenes with 3D pallet/clutter & 0 boxes
     distractor_prob: float = 0.70  # Add 3D totes/rails/posts around pallet as background
     cast_shadows: bool = True  # Ray-box 3D cast shadows across boxes, pallet, and floor
@@ -128,7 +128,13 @@ def _sample_camera_extrinsics(
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Build ``cam_T_world`` (world -> camera optical frame: +X right, +Y down, +Z forward)."""
     cam_h = float(rng.uniform(cfg.min_cam_height_m, cfg.max_cam_height_m))
-    tilt = math.radians(float(rng.uniform(0.0, cfg.max_cam_tilt_deg)))
+    # Bias heavily toward near-90deg top-down robot poses (75% within 0-6 deg, 25% up to max_cam_tilt_deg)
+    near_nadir_max = min(6.0, float(cfg.max_cam_tilt_deg))
+    if rng.random() < 0.75 or cfg.max_cam_tilt_deg <= near_nadir_max:
+        tilt_deg = float(rng.uniform(0.0, near_nadir_max))
+    else:
+        tilt_deg = float(rng.uniform(near_nadir_max, cfg.max_cam_tilt_deg))
+    tilt = math.radians(tilt_deg)
     azim = float(rng.uniform(0.0, 2.0 * math.pi))
     roll = float(rng.uniform(0.0, 2.0 * math.pi))
 
@@ -269,6 +275,27 @@ def _make_face_texture(
         for gy in range(8, tex_h - 8, step):
             for gx in range(8, tex_w - 8, step):
                 cv2.rectangle(tex_u8, (gx, gy), (gx + step // 2, gy + step // 2), dark, -1)
+        return tex_u8, tape_mask
+
+    if solid.kind == "smooth_table":
+        # Smooth matte workbench / packing table (light-gray, white, laminate, charcoal)
+        # Occasionally includes a flat taped paper/checkerboard sheet (background=0!)
+        tex += rng.normal(0.0, 2.5, size=(tex_h, tex_w, 1)).astype(np.float32)
+        tex_u8 = np.clip(tex, 0.0, 255.0).astype(np.uint8)
+        if is_top and rng.random() < 0.35:
+            pw = int(rng.integers(24, 52))
+            ph = int(rng.integers(24, 48))
+            px0 = int(rng.integers(12, max(13, tex_w - pw - 12)))
+            py0 = int(rng.integers(12, max(13, tex_h - ph - 12)))
+            paper_col = (int(rng.integers(215, 246)),) * 3
+            cv2.rectangle(tex_u8, (px0, py0), (px0 + pw, py0 + ph), paper_col, -1)
+            if rng.random() < 0.55:
+                # Subtle calibration grid / printed markings on flat paper sheet
+                sq = max(4, min(pw, ph) // 6)
+                for gy in range(py0 + 4, py0 + ph - sq, sq):
+                    for gx in range(px0 + 4, px0 + pw - sq, sq):
+                        if ((gx + gy) // sq) % 2 == 0:
+                            cv2.rectangle(tex_u8, (gx, gy), (gx + sq - 1, gy + sq - 1), (35, 35, 38), -1)
         return tex_u8, tape_mask
 
     if solid.kind in ("metal_rail", "tote_wall", "distractor"):
@@ -415,7 +442,7 @@ def _build_support_structure(
             base_color_rgb=col,
         )
 
-    if choice < 0.56:
+    if choice < 0.44:
         # True 3D EUR/EPAL or US wooden pallet (real 3D slats + gaps to concrete floor below!)
         px = float(rng.choice([1.20, 1.10, 1.00]))
         py = float(rng.choice([0.80, 0.90, 1.00]))
@@ -442,7 +469,7 @@ def _build_support_structure(
             )
         return solids, pallet_h, px, py
 
-    if choice < 0.76:
+    if choice < 0.62:
         # True 3D plastic industrial pallet (CHEP blue / PECO red / dark HDPE gray-black)
         px = float(rng.choice([1.20, 1.05]))
         py = float(rng.choice([0.80, 0.95]))
@@ -456,7 +483,7 @@ def _build_support_structure(
         ]
         return solids, pallet_h, px, py
 
-    if choice < 0.90:
+    if choice < 0.78:
         # Steel roller conveyor deck with elevated side guide rails (huge real-world distractor!)
         px = 1.25
         py = float(rng.uniform(0.68, 0.88))
@@ -474,6 +501,24 @@ def _build_support_structure(
         for sy in (-py * 0.5, py * 0.5):
             solids.append(_placed(0.0, sy, rail_h * 0.5, (px + 0.06, 0.045, rail_h), "metal_rail", rail_col))
         return solids, conv_h, px - 0.10, py - 0.12
+
+    if choice < 0.94:
+        # Smooth flat packing table / workbench (teaches models NOT to mask smooth tables/papers as cartons!)
+        px = float(rng.uniform(1.10, 1.55))
+        py = float(rng.uniform(0.72, 1.05))
+        table_h = float(rng.uniform(0.25, 0.45))
+        table_palette = [
+            (182, 188, 194),  # cool light gray lab table
+            (215, 218, 220),  # matte off-white workbench
+            (156, 162, 168),  # medium steel-gray table
+            (196, 184, 166),  # beige laminate desk
+            (132, 108, 84),   # smooth wood-veneer bench
+            (68, 72, 78),     # dark ESD workbench mat
+        ]
+        base_col = table_palette[int(rng.integers(0, len(table_palette)))]
+        col = tuple(int(np.clip(c + rng.integers(-12, 13), 25, 240)) for c in base_col)
+        solids = [_placed(0.0, 0.0, table_h - 0.020, (px, py, 0.040), "smooth_table", col)]  # type: ignore[arg-type]
+        return solids, table_h, px - 0.08, py - 0.08
 
     # Bare concrete/metal floor (Z = 0)
     return [], 0.0, 1.05, 0.85
@@ -619,16 +664,16 @@ def _generate_carton_stack(
     boxes: list[_Solid3D] = []
     box_id = 1
 
-    # --- Topology 1 (22%): Sparse / single / partially depalletized cartons on exposed pallet ---
-    # Crucial for real factories: teaches model to find 1-3 boxes while IGNORING the huge wooden pallet!
-    if topology < 0.22:
+    # --- Topology 1 (18%): Sparse / single / partially depalletized cartons on exposed pallet/table ---
+    # Crucial for real factories: teaches model to find 1-4 boxes while IGNORING pallets/tables!
+    if topology < 0.18:
         n_boxes = int(rng.integers(1, 5))
         placed_xyr: list[tuple[float, float, float]] = []
         for _ in range(n_boxes * 6):
             if len(boxes) >= n_boxes:
                 break
-            bw = float(rng.uniform(0.14, 0.38))
-            bl = float(rng.uniform(0.12, 0.32))
+            bw = float(rng.uniform(0.16, 0.44))
+            bl = float(rng.uniform(0.14, 0.38))
             bh = float(rng.uniform(0.07, 0.24))
             rad = 0.5 * math.hypot(bw, bl) + 0.01
             lim_x = max(0.04, pallet_px * 0.46 - bw * 0.5)
@@ -641,25 +686,134 @@ def _generate_carton_stack(
             boxes.append(_make_carton(box_id, cx, cy, support_z, (bw, bl, bh), yaw))
             placed_xyr.append((cx, cy, rad))
             box_id += 1
-            # Optionally stack 1 box on top of this sparse box
-            if rng.random() < 0.35 and len(boxes) < n_boxes + 1:
-                ubw = bw * float(rng.uniform(0.70, 0.98))
-                ubl = bl * float(rng.uniform(0.70, 0.98))
-                ubh = float(rng.uniform(0.07, 0.18))
+            # Frequently stack a smaller box centered or offset on top (creates visible rim below!)
+            if rng.random() < 0.45 and len(boxes) < n_boxes + 2:
+                ubw = bw * float(rng.uniform(0.42, 0.86))
+                ubl = bl * float(rng.uniform(0.42, 0.86))
+                ubh = float(rng.uniform(0.07, 0.20))
+                max_ox = max(0.01, (bw - ubw) * 0.40)
+                max_oy = max(0.01, (bl - ubl) * 0.40)
                 boxes.append(
                     _make_carton(
                         box_id,
-                        cx + float(rng.uniform(-0.02, 0.02)),
-                        cy + float(rng.uniform(-0.02, 0.02)),
+                        cx + float(rng.uniform(-max_ox, max_ox)),
+                        cy + float(rng.uniform(-max_oy, max_oy)),
                         support_z + bh,
                         (ubw, ubl, ubh),
-                        yaw + float(rng.uniform(-0.18, 0.18)),
+                        yaw + float(rng.uniform(-0.35, 0.35)),
                     )
                 )
                 box_id += 1
         return boxes
 
-    # --- Topology 2 (78%): Structured 1-to-4 layer palletized grid (full or half-picked) ---
+    # --- Topology 2 (30%): Nested / Pyramid / Bridging Multi-Layer Stacks (Near-90deg Top-Down!) ---
+    # Explicitly teaches ALL 3 pipelines to detect a larger bottom carton even when a smaller top
+    # carton covers its center (hollow-ring, U-shape, L-shape, or bridging across 2 lower cartons).
+    if topology < 0.48:
+        if rng.random() < 0.65:
+            # Sub-mode A: Concentric or offset nested pyramid stacks (1-3 base cartons)
+            n_bases = int(rng.integers(1, 4))
+            placed_xyr = []
+            for _ in range(n_bases * 8):
+                if len(placed_xyr) >= n_bases:
+                    break
+                bw = float(rng.uniform(0.28, min(0.54, pallet_px * 0.72)))
+                bl = float(rng.uniform(0.24, min(0.46, pallet_py * 0.72)))
+                bh = float(rng.uniform(0.09, 0.22))
+                rad = 0.5 * math.hypot(bw, bl) + 0.008
+                lim_x = max(0.02, pallet_px * 0.45 - bw * 0.5)
+                lim_y = max(0.02, pallet_py * 0.45 - bl * 0.5)
+                cx = 0.0 if (n_bases == 1 and rng.random() < 0.6) else float(rng.uniform(-lim_x, lim_x))
+                cy = 0.0 if (n_bases == 1 and rng.random() < 0.6) else float(rng.uniform(-lim_y, lim_y))
+                if any(math.hypot(cx - ox, cy - oy) < (rad + orad) for ox, oy, orad in placed_xyr):
+                    continue
+                yaw = float(rng.uniform(-0.35, 0.35))
+                boxes.append(_make_carton(box_id, cx, cy, support_z, (bw, bl, bh), yaw))
+                placed_xyr.append((cx, cy, rad))
+                box_id += 1
+
+                # Tier 2: smaller carton centered (hollow frame/ring) OR offset (L/U-shape) on top!
+                ubw = bw * float(rng.uniform(0.40, 0.78))
+                ubl = bl * float(rng.uniform(0.40, 0.78))
+                ubh = float(rng.uniform(0.08, 0.20))
+                if rng.random() < 0.55:
+                    # Centered on bottom box (exact match to 153620 & 153714!)
+                    ox = float(rng.uniform(-0.02, 0.02))
+                    oy = float(rng.uniform(-0.02, 0.02))
+                else:
+                    # Offset toward one edge/corner (creates L-shape or U-shape bottom box!)
+                    ox = float(rng.uniform(-(bw - ubw) * 0.45, (bw - ubw) * 0.45))
+                    oy = float(rng.uniform(-(bl - ubl) * 0.45, (bl - ubl) * 0.45))
+                rz_b = _rot_z(yaw)
+                w_off = rz_b @ np.array([ox, oy, 0.0])
+                t2_cx, t2_cy = cx + float(w_off[0]), cy + float(w_off[1])
+                t2_yaw = yaw + (0.0 if rng.random() < 0.5 else float(rng.uniform(-0.45, 0.45)))
+                boxes.append(_make_carton(box_id, t2_cx, t2_cy, support_z + bh, (ubw, ubl, ubh), t2_yaw))
+                box_id += 1
+
+                # Optional Tier 3 pyramid box (30% chance when tier 2 is large enough)
+                if rng.random() < 0.30 and ubw >= 0.20 and ubl >= 0.18:
+                    t3_w = ubw * float(rng.uniform(0.48, 0.76))
+                    t3_l = ubl * float(rng.uniform(0.48, 0.76))
+                    t3_h = float(rng.uniform(0.07, 0.15))
+                    boxes.append(
+                        _make_carton(
+                            box_id,
+                            t2_cx + float(rng.uniform(-0.02, 0.02)),
+                            t2_cy + float(rng.uniform(-0.02, 0.02)),
+                            support_z + bh + ubh,
+                            (t3_w, t3_l, t3_h),
+                            t2_yaw + float(rng.uniform(-0.25, 0.25)),
+                        )
+                    )
+                    box_id += 1
+            return boxes
+
+        # Sub-mode B: Bridging stack (upper box straddles 2 adjacent equal-height bottom boxes!)
+        b_h = float(rng.uniform(0.10, 0.20))
+        bw = float(rng.uniform(0.20, 0.34))
+        bl = float(rng.uniform(0.20, 0.34))
+        gap_b = float(rng.uniform(0.002, 0.020))
+        stack_yaw = float(rng.uniform(-0.25, 0.25))
+        rz_s = _rot_z(stack_yaw)
+        cols_b = int(rng.choice([2, 3]))
+        rows_b = int(rng.choice([1, 2]))
+        base_centers: list[tuple[float, float]] = []
+        tot_x = cols_b * bw + (cols_b - 1) * gap_b
+        tot_y = rows_b * bl + (rows_b - 1) * gap_b
+        for ci in range(cols_b):
+            for ri in range(rows_b):
+                lx = -tot_x * 0.5 + (ci + 0.5) * bw + ci * gap_b
+                ly = -tot_y * 0.5 + (ri + 0.5) * bl + ri * gap_b
+                w_xy = rz_s @ np.array([lx, ly, 0.0])
+                boxes.append(_make_carton(box_id, float(w_xy[0]), float(w_xy[1]), support_z, (bw, bl, b_h), stack_yaw))
+                base_centers.append((lx, ly))
+                box_id += 1
+        # Place 1-2 upper cartons bridging across pairs of lower cartons
+        n_bridge = 1 if len(base_centers) <= 2 else int(rng.integers(1, 3))
+        for _ in range(n_bridge):
+            idx_a = int(rng.integers(0, len(base_centers)))
+            idx_b = (idx_a + 1) % len(base_centers)
+            mx = 0.5 * (base_centers[idx_a][0] + base_centers[idx_b][0]) + float(rng.uniform(-0.03, 0.03))
+            my = 0.5 * (base_centers[idx_a][1] + base_centers[idx_b][1]) + float(rng.uniform(-0.03, 0.03))
+            w_m = rz_s @ np.array([mx, my, 0.0])
+            ubw = bw * float(rng.uniform(0.65, 1.15))
+            ubl = bl * float(rng.uniform(0.60, 0.95))
+            ubh = float(rng.uniform(0.08, 0.18))
+            boxes.append(
+                _make_carton(
+                    box_id,
+                    float(w_m[0]),
+                    float(w_m[1]),
+                    support_z + b_h,
+                    (ubw, ubl, ubh),
+                    stack_yaw + float(rng.uniform(-0.30, 0.30)),
+                )
+            )
+            box_id += 1
+        return boxes
+
+    # --- Topology 3 (52%): Structured 1-to-4 layer palletized grid (full or half-picked) ---
     num_layers = int(rng.integers(cfg.min_layers, cfg.max_layers + 1))
     cols = int(rng.integers(2, 5))
     rows = int(rng.integers(2, 4))
@@ -727,8 +881,8 @@ def _generate_carton_stack(
             for cx, cy, bw, bl, z_sup in prev_layer_cells:
                 if rng.random() > keep_prob:
                     continue
-                ubw = bw * float(rng.uniform(0.92, 1.00) if uniform_sku else rng.uniform(0.72, 1.02))
-                ubl = bl * float(rng.uniform(0.92, 1.00) if uniform_sku else rng.uniform(0.72, 1.02))
+                ubw = bw * float(rng.uniform(0.90, 1.00) if uniform_sku else rng.uniform(0.50, 1.00))
+                ubl = bl * float(rng.uniform(0.90, 1.00) if uniform_sku else rng.uniform(0.50, 1.00))
                 ubh = sku_h if uniform_sku else float(rng.uniform(0.08, 0.17))
                 ox = float(rng.uniform(-0.016, 0.016))
                 oy = float(rng.uniform(-0.016, 0.016))

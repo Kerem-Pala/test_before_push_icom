@@ -94,8 +94,14 @@ def _task_aligned_assign(
     topk: int = 10,
     alpha: float = 0.5,
     beta: float = 2.0,
+    gt_masks: torch.Tensor | None = None,  # Optional (G, H, W) bool visible masks
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Assign top-k aligned anchors to each GT box (handles G=0 empty scenes cleanly).
+    """Assign top-k aligned anchors to each GT box (handles G=0 empty scenes & nested stacks).
+
+    When ``gt_masks`` is provided, candidate anchors for each GT box are restricted to its
+    *visible* mask pixels whenever at least one anchor center lands on the mask — preventing
+    an upper box sitting centered on a larger lower box from stealing all positive anchors
+    of the lower box!
 
     Returns:
       - ``fg_mask (A,) bool``: which anchors are positive
@@ -112,7 +118,7 @@ def _task_aligned_assign(
     if num_gt == 0:
         return fg_mask, assigned_gt, target_scores
 
-    # 1. Check which anchor centers lie inside each GT box: (G, A)
+    # 1. Check which anchor centers lie inside each GT box (and strictly on its visible mask when available)
     ax = anchors[:, 0].unsqueeze(0)  # (1, A)
     ay = anchors[:, 1].unsqueeze(0)
     in_gt = (
@@ -121,6 +127,14 @@ def _task_aligned_assign(
         & (ay >= gt_boxes[:, 1:2])
         & (ay <= gt_boxes[:, 3:4])
     )
+    if gt_masks is not None and gt_masks.shape[0] == num_gt and gt_masks.ndim == 3:
+        mh, mw = int(gt_masks.shape[1]), int(gt_masks.shape[2])
+        if mh > 0 and mw > 0:
+            ax_i = anchors[:, 0].long().clamp(0, mw - 1)
+            ay_i = anchors[:, 1].long().clamp(0, mh - 1)
+            in_vis = gt_masks[:, ay_i, ax_i].bool()  # (G, A)
+            has_vis = in_vis.any(dim=1, keepdim=True)
+            in_gt = torch.where(has_vis, in_gt & in_vis, in_gt)
     # Fallback for ultra-tiny boxes with 0 anchor centers strictly inside: pick nearest center
     empty_gt = ~in_gt.any(dim=1)
     if torch.any(empty_gt):
@@ -249,6 +263,7 @@ class DualStreamSegLoss(nn.Module):
                 gt_boxes,
                 gt_labels,
                 topk=self.tal_topk,
+                gt_masks=gt_masks,
             )
             target_scores_all[b] = t_scores
             pos_w_sum = t_scores.sum()

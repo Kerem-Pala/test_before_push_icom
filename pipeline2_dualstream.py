@@ -72,7 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_tr.add_argument("--rgb-dropout", type=float, default=0.12, help="Blackout RGB prob (trains lighting-proof geometry!).")
     p_tr.add_argument("--no-multi-scale", action="store_true")
     p_tr.add_argument("--eval-every", type=int, default=1)
-    p_tr.add_argument("--num-workers", type=int, default=0)
+    p_tr.add_argument("--num-workers", type=int, default=4)
     p_tr.add_argument("--no-amp", action="store_true")
     p_tr.add_argument("--device", default="auto", choices=["auto", "cuda", "cpu"])
     p_tr.add_argument("--seed", type=int, default=42)

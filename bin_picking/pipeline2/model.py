@@ -26,6 +26,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torchvision import models as tvm
+from torchvision.ops import box_iou as tv_box_iou
 from torchvision.ops import nms as tv_nms
 from torchvision.ops import roi_align as tv_roi_align
 
@@ -64,6 +65,100 @@ P2_VARIANTS: dict[str, dict[str, Any]] = {
         "default_hw": (480, 640),  # Full 640x480 high-detail factory mode
     },
 }
+
+
+def roi_rim_anchor_depth(d_pool: torch.Tensor) -> torch.Tensor:
+    """Occlusion-safe box depth anchor from 4 inner-edge midpoints.
+
+    Unlike a center crop (which samples the *upper* occluder when a smaller box sits
+    centered on top of a larger bottom box), taking the 2nd-lowest value among the 4
+    inner-edge midpoints locks onto the target box's own depth for unoccluded boxes,
+    45-deg rotated boxes, hollow-ring nested bottom boxes, and L/U-shaped lower boxes.
+    """
+    h, w = int(d_pool.shape[-2]), int(d_pool.shape[-1])
+    if h >= 16 and w >= 16:
+        c0_h, c1_h = max(0, h // 2 - 4), min(h, h // 2 + 4)
+        c0_w, c1_w = max(0, w // 2 - 4), min(w, w // 2 + 4)
+        top = d_pool[:, :, 3:6, c0_w:c1_w].mean(dim=(2, 3), keepdim=True)
+        bot = d_pool[:, :, h - 6 : h - 3, c0_w:c1_w].mean(dim=(2, 3), keepdim=True)
+        lft = d_pool[:, :, c0_h:c1_h, 3:6].mean(dim=(2, 3), keepdim=True)
+        rgt = d_pool[:, :, c0_h:c1_h, w - 6 : w - 3].mean(dim=(2, 3), keepdim=True)
+    else:
+        c0_h, c1_h = max(0, h // 2 - 1), min(h, h // 2 + 2)
+        c0_w, c1_w = max(0, w // 2 - 1), min(w, w // 2 + 2)
+        top = d_pool[:, :, 1:2, c0_w:c1_w].mean(dim=(2, 3), keepdim=True)
+        bot = d_pool[:, :, h - 2 : h - 1, c0_w:c1_w].mean(dim=(2, 3), keepdim=True)
+        lft = d_pool[:, :, c0_h:c1_h, 1:2].mean(dim=(2, 3), keepdim=True)
+        rgt = d_pool[:, :, c0_h:c1_h, w - 2 : w - 1].mean(dim=(2, 3), keepdim=True)
+    probes = torch.cat([top, bot, lft, rgt], dim=2)  # (K, 1, 4, 1)
+    return torch.sort(probes, dim=2).values[:, :, 1:2, :]
+
+
+@torch.no_grad()
+def depth_aware_box_nms(
+    boxes: torch.Tensor,  # (N, 4) xyxy in in_hw coords
+    scores: torch.Tensor,  # (N,)
+    iou_threshold: float,
+    rel_depth_map: Optional[torch.Tensor] = None,  # (1, ph, pw) or (ph, pw) for one image
+    in_hw: Optional[tuple[int, int]] = None,
+    depth_diff_tol: float = 0.10,
+    hard_iou_threshold: float = 0.85,
+    max_dets: int = 100,
+) -> torch.Tensor:
+    """3D depth-aware Box-NMS preserving stacked/nested bottom boxes under smaller top boxes.
+
+    Standard 2D Box-NMS deletes a larger bottom box when a smaller top box sits centered on it
+    (2D Box IoU ~ 0.60-0.78). Here, overlapping boxes in `(iou_threshold, hard_iou_threshold]`
+    are ONLY suppressed if their 3D rim relative depths lie on the same height layer
+    (`|rim_d_i - rim_d_j| < depth_diff_tol`). When `rel_depth_map` is absent or zero (RGB-only),
+    this reduces cleanly to standard 2D Box-NMS.
+    """
+    n = int(boxes.shape[0])
+    if n == 0:
+        return torch.zeros((0,), device=boxes.device, dtype=torch.long)
+    if n == 1 or rel_depth_map is None or in_hw is None:
+        return tv_nms(boxes, scores, iou_threshold)[:max_dets]
+
+    dmap = rel_depth_map.squeeze(0).float() if rel_depth_map.ndim == 3 else rel_depth_map.float()
+    if float(dmap.abs().max().item()) < 1e-4:
+        return tv_nms(boxes, scores, iou_threshold)[:max_dets]
+
+    ph, pw = int(dmap.shape[-2]), int(dmap.shape[-1])
+    in_h, in_w = int(in_hw[0]), int(in_hw[1])
+    sx = float(pw) / float(max(1, in_w))
+    sy = float(ph) / float(max(1, in_h))
+
+    order = torch.argsort(scores, descending=True)
+    bx_s = boxes[order].float()
+    bw = (bx_s[:, 2] - bx_s[:, 0]).clamp_min(1.0)
+    bh = (bx_s[:, 3] - bx_s[:, 1]).clamp_min(1.0)
+    cx = 0.5 * (bx_s[:, 0] + bx_s[:, 2])
+    cy = 0.5 * (bx_s[:, 1] + bx_s[:, 3])
+
+    # Sample 4 inner-rim edge midpoints per box (inset 5% from box edge so even narrow 8%-wide
+    # visible rims of a nested bottom box stay strictly on the bottom box, not the top occluder!)
+    px = torch.stack([cx, cx, bx_s[:, 0] + 0.05 * bw, bx_s[:, 2] - 0.05 * bw], dim=1)
+    py = torch.stack([bx_s[:, 1] + 0.05 * bh, bx_s[:, 3] - 0.05 * bh, cy, cy], dim=1)
+    ix = (px * sx).long().clamp(0, pw - 1)
+    iy = (py * sy).long().clamp(0, ph - 1)
+    rim_vals = dmap[iy, ix]  # (N, 4)
+    rim_d = torch.sort(rim_vals, dim=1).values[:, 1]  # 2nd-lowest = target box rim depth
+
+    ious = tv_box_iou(bx_s, bx_s)
+    same_layer = (rim_d[:, None] - rim_d[None, :]).abs() < depth_diff_tol
+    suppress_mat = (ious > hard_iou_threshold) | ((ious > iou_threshold) & same_layer)
+
+    suppressed = torch.zeros(n, dtype=torch.bool, device=boxes.device)
+    kept: list[int] = []
+    for i in range(n):
+        if suppressed[i]:
+            continue
+        kept.append(i)
+        if len(kept) >= max_dets:
+            break
+        suppressed |= suppress_mat[i]
+
+    return order[torch.tensor(kept, device=boxes.device, dtype=torch.long)]
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +441,7 @@ class Stride4MaskFeatureHead(nn.Module):
             in_1d = (g01 >= pad_f) & (g01 <= (1.0 - pad_f))
             box_prior = (in_1d.view(1, 1, 32, 1) & in_1d.view(1, 1, 1, 32)).expand(k, 1, 32, 32).to(dtype=target_dtype)
 
-        # 2. RoI-Centered Relative Depth (0.0 on this box's surface, non-zero on higher/lower neighbors!)
+        # 2. RoI-Centered Relative Depth using occlusion-safe inner-rim anchor (handles nested boxes!)
         if rel_depth_p4 is not None:
             d_pool = tv_roi_align(
                 rel_depth_p4.float(),
@@ -356,8 +451,8 @@ class Stride4MaskFeatureHead(nn.Module):
                 sampling_ratio=2,
                 aligned=True,
             )
-            center_d = d_pool[:, :, 12:20, 12:20].mean(dim=(2, 3), keepdim=True)
-            rel_d_centered = (d_pool - center_d).clamp(-1.5, 1.5).to(dtype=target_dtype)
+            anchor_d = roi_rim_anchor_depth(d_pool)
+            rel_d_centered = (d_pool - anchor_d).clamp(-1.5, 1.5).to(dtype=target_dtype)
         else:
             rel_d_centered = torch.zeros((k, 1, 32, 32), device=pooled.device, dtype=target_dtype)
 
@@ -629,7 +724,14 @@ def decode_dualstream_outputs(
             top_idx = torch.topk(sc, pre_nms_topk).indices
             sc, lb, bx = sc[top_idx], lb[top_idx], bx[top_idx]
 
-        nms_idx = tv_nms(bx, sc, box_nms_iou)[:max_dets]
+        nms_idx = depth_aware_box_nms(
+            bx,
+            sc,
+            box_nms_iou,
+            rel_depth_map=rel_depth_p4[b] if rel_depth_p4 is not None else None,
+            in_hw=(in_h, in_w),
+            max_dets=max_dets,
+        )
         sc, lb, bx = sc[nms_idx], lb[nms_idx], bx[nms_idx]
         exp_bx = model.mask_head.expand_boxes(bx, in_h, in_w)
         b_col = torch.full((exp_bx.shape[0], 1), float(b), device=device, dtype=torch.float32)

@@ -145,3 +145,41 @@ def remap_instance_mask(
         out[m] = next_id
         next_id += 1
     return out, next_id - 1
+
+
+class _NoOpProgressBar:
+    """Minimal fallback iterable when ``tqdm`` is unavailable."""
+
+    def __init__(self, iterable: Any) -> None:
+        self._iterable = iterable
+
+    def __iter__(self) -> Any:
+        return iter(self._iterable)
+
+    def set_postfix(self, *args: Any, **kwargs: Any) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def make_progress_bar(
+    iterable: Any,
+    desc: str = "",
+    unit: str = "batch",
+    leave: bool = False,
+) -> Any:
+    """Wrap an iterable in a live ``tqdm`` progress bar with graceful fallback."""
+    try:
+        from tqdm import tqdm
+
+        return tqdm(
+            iterable,
+            desc=desc,
+            unit=unit,
+            dynamic_ncols=True,
+            leave=leave,
+            mininterval=0.25,
+        )
+    except ImportError:
+        return _NoOpProgressBar(iterable)

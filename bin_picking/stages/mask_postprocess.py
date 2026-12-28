@@ -310,6 +310,7 @@ def finalize_carton_instance_mask(
             min_box_area_m2=config.min_box_area_m2,
             max_box_area_m2=config.max_box_area_m2,
             max_mask_depth_iqr_m=config.max_mask_depth_iqr_m,
+            min_local_elevation_m=config.min_local_elevation_m,
             background_depth_m=background_depth_m,
             bg_height_margin_m=config.bg_height_margin_m,
             roi_polygon_norm=config.roi_polygon_norm,
