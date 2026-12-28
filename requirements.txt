@@ -1,0 +1,43 @@
+# Industrial Bin Picking — Core Dependencies (Training & Inference)
+# Python 3.10–3.12 recommended (Python 3.11 has widest CUDA + RealSense wheel support).
+# Works cleanly on Windows 10/11 and Linux (including headless RTX A4000 training PCs).
+#
+# ==============================================================================
+# STEP 1 (GPU PCs — RUN THIS FIRST BEFORE THIS FILE):
+#   Install PyTorch + TorchVision matching your NVIDIA driver (`nvidia-smi`):
+#     CUDA 12.4 (RTX 30xx / A4000 / 40xx, driver >= 550.54):
+#       pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
+#     CUDA 12.6 / 12.8 (newer drivers / Blackwell RTX 50xx):
+#       pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+#     CUDA 11.8 (older drivers >= 452.39):
+#       pip install torch torchvision --index-url https://download.pytorch.org/whl/cu118
+#
+# STEP 2:
+#   Training-only / offline PC (no RealSense camera needed):
+#     pip install -r requirements.txt
+#   Live RealSense D435 / D415 machine (adds pyrealsense2):
+#     pip install -r requirements-camera.txt
+#
+# NOTE:
+#   - Do NOT install `rfdetr[train]` or `rfdetr[stream]`: our custom trainers in
+#     bin_picking/ require zero C++ build tools (no pycocotools compile, no
+#     pytorch-lightning, no opencv-python-headless GUI conflicts).
+#   - Do NOT install torchaudio or xformers (unused and prone to CUDA DLL conflicts).
+# ==============================================================================
+
+# Deep Learning Core (kept unpinned to exact patch so existing +cuXXX wheels stay intact)
+torch>=2.4.0,<3.0.0
+torchvision>=0.19.0,<1.0.0
+
+# PromptDA (>=4.51) + SAM 2 (>=4.56) + Pipeline 1 Apache 2.0 RF-DETR-Seg
+transformers>=4.56.0
+huggingface-hub>=0.28.0
+safetensors>=0.4.3
+packaging>=23.0
+rfdetr>=1.13.0
+
+# Vision & Numerical Processing (compatible with BOTH NumPy 1.26.x and NumPy 2.x)
+numpy>=1.26.4,<3.0.0
+opencv-python>=4.9.0,<5.0.0
+pillow>=11.0.0
+scipy>=1.10.0

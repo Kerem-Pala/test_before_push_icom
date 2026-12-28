@@ -1,0 +1,42 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+.eggs/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Virtual environments & local env files
+.venv/
+venv/
+env/
+.conda/
+.env
+
+# Root-level datasets, captures, samples & model checkpoints
+# (Anchored with leading '/' so package modules like bin_picking/data/ are NEVER ignored!)
+/outputs/
+/samples/
+/data/
+/checkpoints/
+*_empty_bg.png
+*.ckpt
+*.pth
+*.pt
+*.onnx
+*.engine
+*.bag
+*.log
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+desktop.ini

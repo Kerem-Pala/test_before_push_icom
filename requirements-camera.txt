@@ -1,0 +1,9 @@
+# Industrial Bin Picking — Live Camera Machine Dependencies (Core + Intel RealSense SDK)
+# Use this on machines connected to an Intel RealSense D435 / D435i / D415 (Windows/Linux x86_64).
+# Install PyTorch CUDA wheels FIRST (see requirements.txt), then run:
+#   pip install -r requirements-camera.txt
+
+-r requirements.txt
+
+# Intel RealSense D400 Series SDK (prebuilt wheels for Windows/Linux x86_64 Python 3.10–3.12)
+pyrealsense2>=2.54.0

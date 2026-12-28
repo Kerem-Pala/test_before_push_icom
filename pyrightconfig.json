@@ -1,0 +1,20 @@
+{
+  "typeCheckingMode": "standard",
+  "include": [
+    "bin_picking",
+    "pipeline1_rfdetr.py",
+    "pipeline2_dualstream.py",
+    "compare_pipelines.py",
+    "generate_synthetic_boxes.py",
+    "run_phase1.py",
+    "run_roadmap1.py"
+  ],
+  "exclude": [
+    "data",
+    "checkpoints",
+    "outputs",
+    "samples",
+    "**/__pycache__"
+  ],
+  "reportMissingTypeStubs": false
+}

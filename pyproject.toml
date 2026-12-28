@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bin-picking"
+version = "0.1.0"
+description = "Commercial-safe industrial bin-picking RGB-D pipeline (RealSense D435 + PromptDA + RF-DETR-RGBD / DualStream-RGBD)."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0,<3.0.0",
+    "torchvision>=0.19.0,<1.0.0",
+    "transformers>=4.56.0",
+    "huggingface-hub>=0.28.0",
+    "safetensors>=0.4.3",
+    "packaging>=23.0",
+    "rfdetr>=1.13.0",
+    "numpy>=1.26.4,<3.0.0",
+    "opencv-python>=4.9.0,<5.0.0",
+    "pillow>=11.0.0",
+    "scipy>=1.10.0",
+]
+
+[project.optional-dependencies]
+camera = [
+    "pyrealsense2>=2.54.0",
+]
+dev = [
+    "ruff>=0.8.0",
+    "basedpyright>=1.20.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["bin_picking*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = ["data", "checkpoints", "outputs", "samples"]
